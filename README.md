@@ -21,6 +21,12 @@ python demo.py                # console report + output/ artifacts
 python -m pytest tests/ -v    # sanity checks against hand-computed values
 ```
 
+Or point it straight at your own data, no code changes:
+
+```bash
+python cli.py your_labels.csv --item-col unit --annotator-col rater --label-col verdict
+```
+
 ## What the demo shows
 
 The bundled synthetic dataset simulates three annotators labeling 60
@@ -50,9 +56,11 @@ the guideline with worked examples, then re-measure.
 |---|---|
 | `metrics.py` | percent agreement, Cohen's κ, pairwise κ matrix, Fleiss' κ, Krippendorff's α, bootstrap CIs |
 | `report.py` | item-level consensus report, review queue, confusion tables, plots |
+| `cli.py` | command-line entry point — runs on any labels CSV, JSON out, CI gating |
 | `demo.py` | end-to-end run on the example data |
 | `make_example_data.py` | deterministic synthetic dataset generator |
 | `tests/test_metrics.py` | tests against hand-computable textbook values |
+| `tests/test_cli.py` | column mapping, exit codes, ragged panels, CI gating |
 
 ## Data format
 
@@ -137,11 +145,41 @@ mildly biased and BCa would be better; for deciding whether an interval is too
 wide to trust, the difference doesn't matter. Report the seed with the
 interval so the number is reproducible.
 
+## Running it in CI
+
+The interesting flag is `--fail-under`, which gates on the **interval**, not the point
+estimate:
+
+```bash
+python cli.py labels.csv --level ordinal --categories low,medium,high --fail-under 0.70
+```
+
+```
+[FAIL] floor 0.70 vs interval low 0.628
+      the interval straddles the floor: this sample cannot
+      settle the question either way. Collect more items.
+```
+
+On the bundled data the point estimate is 0.706 — above a 0.70 floor. The interval runs to
+0.628, so the run fails. A point estimate above a threshold with an interval crossing it has
+not cleared anything; it has only failed to rule the failure out. Gating on the point estimate
+is how a dataset ships on a number it never earned.
+
+Exit codes: `0` passed, `1` agreement floor not met, `2` bad input. Bad input is deliberately
+not `1` — a build that cannot find its file should not look like a build that found low
+agreement.
+
+`--json` writes every number, including the interval and its seed, so the run is reproducible
+and a pipeline can read it.
+
 ## Extending
 
 Things this toolkit deliberately leaves open:
-- a CLI wrapper (`python -m annotation_qa report labels.csv`)
+
 - per-annotator drift over time (rolling κ against the panel)
+- BCa intervals, where the percentile method's bias near 1.0 actually matters
+- streaming/large-panel performance — the bootstrap is O(resamples × items) and is fine
+  for thousands of items, not millions
 
 ## License
 
