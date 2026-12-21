@@ -9,15 +9,20 @@ non-zero exit code so the check can gate a build.
     python cli.py labels.csv --level ordinal --categories compliant,borderline,violation
     python cli.py labels.csv --item-col unit --annotator-col rater --label-col verdict
     python cli.py labels.csv --json audit.json --queue review.csv --figures out/
-    python cli.py labels.csv --fail-under 0.70        # exit 1 if the interval misses
+    python cli.py labels.csv --fail-under 0.70        # exit 1 unless the interval clears it
+
+Reads .csv, .tsv, .jsonl and .json. Labels are read as text, so a category called
+"None" or "N/A" is a category, not a blank.
 
 Exit codes:
-    0  ran, and any --fail-under threshold was met
-    1  ran, but the agreement floor was not met (for CI gating)
-    2  bad input -- missing file, missing columns, unusable data
+    0  ran, and any --fail-under floor was cleared
+    1  ran, but the floor was not cleared: missed, not settled, or nothing to measure
+    2  the check could not run: missing file or columns, unusable data, any crash
+A check that could not run never looks like one that passed.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -25,24 +30,28 @@ import sys
 import pandas as pd
 
 from metrics import (
+    BootstrapCI,
+    alpha_ci,
     bootstrap_ci,
-    cohens_kappa,
+    category_alpha,
     fleiss_kappa,
-    format_ci,
     interpret_alpha,
     interpret_kappa,
+    items_to_settle,
     krippendorff_alpha,
     pairwise_kappa,
     percent_agreement,
+    repeatability,
+    verdict,
 )
 from report import (
-    category_disagreement,
-    item_report,
+    diagnose,
     plot_category_consensus,
     plot_pairwise_kappa,
     review_queue,
 )
 
+VERSION = "2.0.0"
 EXIT_OK, EXIT_BELOW_THRESHOLD, EXIT_BAD_INPUT = 0, 1, 2
 
 
@@ -57,30 +66,71 @@ def bad_input(message: str):
     return SystemExit(EXIT_BAD_INPUT)
 
 
+def read_table(path: str) -> pd.DataFrame:
+    """The file as text, in UTF-8 or the Windows encoding Excel still writes."""
+    if not os.path.exists(path):
+        raise bad_input(f"error: no such file: {path}")
+    kind = os.path.splitext(path)[1].lower()
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            if kind in (".jsonl", ".json"):
+                with open(path, encoding=encoding) as f:
+                    text = f.read()
+                # split on newlines alone: text a model wrote can hold other line breaks
+                rows = json.loads(text) if kind == ".json" else \
+                    [json.loads(line) for line in text.split("\n") if line.strip()]
+                df = pd.DataFrame(rows)
+                return df.where(df.isna(), df.astype(str))
+            return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""],
+                               sep="\t" if kind == ".tsv" else ",", encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+        except (ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+            raise bad_input(f"error: cannot read {path}: {exc}") from None
+    raise bad_input(f"error: cannot read {path}: not UTF-8 or Windows-1252 text")
+
+
 def load_labels(path: str, item_col: str, annotator_col: str,
-                label_col: str) -> pd.DataFrame:
-    """Read a CSV and normalise it to the toolkit's three columns.
+                label_col: str, duplicates: str = "error") -> pd.DataFrame:
+    """Read a file and normalise it to the toolkit's three columns.
 
     Fails loudly with the actual column names on offer, because "KeyError:
     'item_id'" is a worse message than saying which columns the file has.
+    Everything dropped or merged on the way is counted in `df.attrs`.
     """
-    if not os.path.exists(path):
-        raise bad_input(f"error: no such file: {path}")
-
-    df = pd.read_csv(path)
+    df = read_table(path)
     wanted = {item_col: "item_id", annotator_col: "annotator", label_col: "label"}
     missing = [c for c in wanted if c not in df.columns]
     if missing:
         raise bad_input(
             f"error: column(s) not found: {', '.join(missing)}\n"
-            f"       file has: {', '.join(df.columns)}\n"
+            f"       file has: {', '.join(map(str, df.columns))}\n"
             f"       map them with --item-col / --annotator-col / --label-col"
         )
 
     df = df[list(wanted)].rename(columns=wanted)
-    df = df.dropna(subset=["item_id", "annotator", "label"])
+    for c in df.columns:
+        df[c] = df[c].str.strip().replace("", None)
+    rows = len(df)
+    df = df.dropna(subset=["item_id", "annotator", "label"]).reset_index(drop=True)
     if df.empty:
         raise bad_input("error: no usable rows after dropping blanks")
+    notes = {"rows_with_blanks": rows - len(df)}
+
+    repeats = None
+    again = df.duplicated(["item_id", "annotator"], keep=False)
+    if again.any():
+        n = int(df.duplicated(["item_id", "annotator"]).sum())
+        if duplicates == "error":
+            one = df[again].iloc[0]
+            raise bad_input(
+                f"error: {n} label(s) repeat an (item, annotator) pair, e.g. "
+                f"{one['item_id']} / {one['annotator']}\n"
+                f"       say which to keep: --duplicates first, or --duplicates last\n"
+                f"       (either way the repeats are used to measure each rater against themselves)")
+        repeats = repeatability(df)
+        df = df.drop_duplicates(["item_id", "annotator"], keep=duplicates).reset_index(drop=True)
+        notes["repeated_labels"] = n
 
     per_item = df.groupby("item_id")["annotator"].nunique()
     if (per_item >= 2).sum() == 0:
@@ -88,21 +138,70 @@ def load_labels(path: str, item_col: str, annotator_col: str,
             "error: no item has two or more annotators, so there is no "
             "agreement to measure"
         )
+    notes["items_with_one_label"] = int((per_item < 2).sum())
+    folded = {}
+    for c in df["label"].unique():
+        folded.setdefault(c.lower(), []).append(c)
+    notes["same_but_for_case"] = [v for v in folded.values() if len(v) > 1]
+    df.attrs = {"notes": notes, "repeats": repeats}
     return df
+
+
+def json_safe(x):
+    """NaN is not JSON. Write null, so a strict parser can read the report."""
+    if isinstance(x, dict):
+        return {str(k): json_safe(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [json_safe(v) for v in x]
+    if hasattr(x, "item") and not isinstance(x, (str, bytes)):
+        x = x.item()
+    return None if isinstance(x, float) and x != x else x
+
+
+def number(x) -> str:
+    return "n/a" if x is None or x != x else f"{x:.3f}"
+
+
+def describe(notes: dict) -> list:
+    """What the loader did to the file, in words."""
+    out = []
+    if notes["rows_with_blanks"]:
+        out.append(f"{notes['rows_with_blanks']} row(s) with a blank item, rater or label were left out")
+    if notes.get("repeated_labels"):
+        out.append(f"{notes['repeated_labels']} repeated label(s) set aside, one kept per rater and item")
+    if notes["items_with_one_label"]:
+        out.append(f"{notes['items_with_one_label']} item(s) have a single label, so they say nothing about agreement")
+    for group in notes["same_but_for_case"]:
+        out.append(f"{' and '.join(map(repr, group))} differ only by case and count as different labels")
+    return out
+
+
+def explain(state: str, need, n_items: int, floor: float) -> list:
+    if state == "undefined":
+        return ["Every label is the same, so agreement can't be measured. A script that",
+                "always gives one answer would produce this file. That is not a pass."]
+    if state == "blocked":
+        return ["The estimate itself is below the floor. More items won't change that:",
+                "fix the rule or the raters, then measure again."]
+    if state != "not settled":
+        return []
+    if need is None or need > 20 * n_items:
+        return [f"The estimate sits on the floor. Settling it would take {need:,} items or so, which"
+                if need else "The estimate sits on the floor, which",
+                "says fix the rule, not collect more labels."]
+    return [f"The interval crosses the floor, so {n_items} items can't settle it either way.",
+            f"About {need:,} items would, if agreement stays where it is."]
 
 
 def build_metrics(df, level, categories, want_ci, resamples, seed):
     """Compute every headline number once, as plain Python types."""
     out = {}
 
-    def alpha(d):
-        return krippendorff_alpha(d, level=level, categories=categories)
-
     out["n_items"] = int(df["item_id"].nunique())
     out["n_annotators"] = int(df["annotator"].nunique())
     out["n_labels"] = int(len(df))
     out["percent_agreement"] = float(percent_agreement(df))
-    out["krippendorff_alpha"] = float(alpha(df))
+    out["krippendorff_alpha"] = float(krippendorff_alpha(df, level=level, categories=categories))
     out["alpha_level"] = level
     out["alpha_interpretation"] = interpret_alpha(out["krippendorff_alpha"])
 
@@ -115,7 +214,7 @@ def build_metrics(df, level, categories, want_ci, resamples, seed):
         out["fleiss_note"] = str(exc)
 
     if want_ci:
-        ci_a = bootstrap_ci(df, alpha, n_resamples=resamples, seed=seed)
+        ci_a = alpha_ci(df, level, categories, n_resamples=resamples, seed=seed)
         out["alpha_ci"] = {
             "low": ci_a.low, "high": ci_a.high,
             "confidence": ci_a.confidence,
@@ -134,6 +233,17 @@ def build_metrics(df, level, categories, want_ci, resamples, seed):
 
 
 def main(argv=None) -> int:
+    """Run, and turn any crash into exit 2: Python's own exit code for an uncaught
+    error is 1, which a build would read as "the gate failed"."""
+    try:
+        return _main(argv)
+    except (ValueError, OSError) as exc:
+        raise bad_input(f"error: {exc}") from None
+    except Exception as exc:                            # noqa: BLE001
+        raise bad_input(f"error: unexpected {type(exc).__name__}: {exc}") from exc
+
+
+def _main(argv=None) -> int:
     p = argparse.ArgumentParser(
         prog="annotation-qa",
         description="Chance-corrected agreement and disagreement diagnostics "
@@ -154,7 +264,10 @@ def main(argv=None) -> int:
     p.add_argument("--resamples", type=int, default=2000)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--fail-under", type=float, metavar="ALPHA",
-                   help="exit 1 unless the alpha interval clears this floor")
+                   help="exit 1 unless the whole alpha interval clears this floor")
+    p.add_argument("--duplicates", choices=["error", "first", "last"], default="error",
+                   help="a rater who labeled an item more than once: refuse the file "
+                        "(default), or keep the first or last label")
     p.add_argument("--json", metavar="PATH", help="write results as JSON")
     p.add_argument("--queue", metavar="PATH", help="write the review queue as CSV")
     p.add_argument("--queue-threshold", type=float, default=0.67)
@@ -162,7 +275,7 @@ def main(argv=None) -> int:
     p.add_argument("--quiet", action="store_true", help="suppress the console report")
     args = p.parse_args(argv)
 
-    categories = args.categories.split(",") if args.categories else None
+    categories = [c.strip() for c in args.categories.split(",")] if args.categories else None
     if args.level == "ordinal" and not categories:
         raise bad_input(
             "error: --level ordinal needs --categories in rank order, e.g.\n"
@@ -170,7 +283,9 @@ def main(argv=None) -> int:
             "       an alphabetical guess would silently change the answer"
         )
 
-    df = load_labels(args.labels, args.item_col, args.annotator_col, args.label_col)
+    df = load_labels(args.labels, args.item_col, args.annotator_col, args.label_col,
+                     args.duplicates)
+    notes, repeats = df.attrs["notes"], df.attrs["repeats"]
     m = build_metrics(df, args.level, categories,
                       not args.no_ci, args.resamples, args.seed)
 
@@ -191,13 +306,30 @@ def main(argv=None) -> int:
         if "alpha_ci" in m:
             ci = m["alpha_ci"]
             print(f"\n95% interval on alpha:     "
-                  f"[{ci['low']:.3f}, {ci['high']:.3f}]  "
+                  f"[{number(ci['low'])}, {number(ci['high'])}]  "
                   f"({ci['n_resamples']} resamples, seed {ci['seed']})")
+        for text in describe(notes):
+            print(f"note: {text}")
 
-        print("\nPairwise Cohen's kappa:")
-        print(pairwise_kappa(df).round(3).to_string())
-        print("\nConsensus by category (lowest first):")
-        print(category_disagreement(df).round(3).to_string())
+    m["input"] = notes
+    if repeats is not None and len(repeats):
+        m["repeatability"] = repeats.to_dict("index")
+        if not args.quiet:
+            print("\nEach rater against themselves (items labeled more than once):")
+            print(repeats.round(3).to_string())
+    if m["krippendorff_alpha"] == m["krippendorff_alpha"]:
+        m["pairwise_kappa"] = pairwise_kappa(df).to_dict()
+        if not args.no_ci:
+            per_category = category_alpha(df, n_resamples=args.resamples, seed=args.seed)
+            m["category_alpha"] = per_category.to_dict("index")
+            m["diagnosis"] = diagnose(df, args.level, categories, args.resamples, args.seed)
+        if not args.quiet:
+            print("\nPairwise Cohen's kappa:")
+            print(pairwise_kappa(df).round(3).to_string())
+            if not args.no_ci:
+                print("\nAlpha for each category against the rest (weakest first):")
+                print(per_category.round(3).to_string())
+                print(f"\nA person or a rule?  {m['diagnosis']['text']}")
 
     queue = review_queue(df, threshold=args.queue_threshold)
     m["review_queue_size"] = int(len(queue))
@@ -214,34 +346,40 @@ def main(argv=None) -> int:
         if not args.quiet:
             print(f"Wrote 2 figures to {args.figures}")
 
+    point, ci = m["krippendorff_alpha"], m.get("alpha_ci")
+    low, high = (ci["low"], ci["high"]) if ci else (point, point)
+    interval = BootstrapCI(point, low, high, 0.95, args.resamples, 0)
+    reading = {"check": "Krippendorff's alpha", "subject": f"{m['n_annotators']} raters, {m['n_items']} items",
+               "value": point, "low": low if ci else None, "high": high if ci else None,
+               "limit": args.fail_under, "kind": "floor", "n": m["n_items"], "unit": "items", "signed": False,
+               "note": "every label is the same" if point != point else "", "state": "reported"}
+
     status = EXIT_OK
     if args.fail_under is not None:
         floor = args.fail_under
-        ci = m.get("alpha_ci")
-        if ci and ci["low"] == ci["low"]:          # not NaN
-            # Gate on the interval, not the point estimate. A point estimate
-            # above the floor with an interval crossing it has not cleared
-            # anything; it has only failed to rule the failure out.
-            passed = ci["low"] >= floor
-            basis = f"interval low {ci['low']:.3f}"
-            undecided = ci["low"] <= floor <= ci["high"]
-        else:
-            passed = m["krippendorff_alpha"] >= floor
-            basis = f"point estimate {m['krippendorff_alpha']:.3f}"
-            undecided = False
-        m["fail_under"] = {"threshold": floor, "passed": bool(passed),
-                           "basis": basis, "undecided": bool(undecided)}
-        status = EXIT_OK if passed else EXIT_BELOW_THRESHOLD
+        # Gate on the interval, not the point estimate. A point estimate above
+        # the floor with an interval crossing it has not cleared anything; it has
+        # only failed to rule the failure out.
+        state = verdict(interval, floor)
+        need = items_to_settle(interval, m["n_items"], floor) if ci else None
+        reading.update(state=state, to_settle=need, fails=state != "verified")
+        m["fail_under"] = {"threshold": floor, "passed": state == "verified", "state": state,
+                           "basis": f"interval low {number(low)}" if ci else f"point estimate {number(point)}",
+                           "undecided": state == "not settled", "items_to_settle": need}
+        status = EXIT_OK if state == "verified" else EXIT_BELOW_THRESHOLD
         if not args.quiet:
-            verdict = "PASS" if passed else "FAIL"
-            print(f"\n[{verdict}] floor {floor:.2f} vs {basis}")
-            if undecided:
-                print("      the interval straddles the floor: this sample cannot")
-                print("      settle the question either way. Collect more items.")
+            print(f"\n[{'PASS' if status == EXIT_OK else 'FAIL'}] floor {floor:.2f}: {state.upper()} "
+                  f"({m['fail_under']['basis']})")
+            for line in explain(state, need, m["n_items"], floor):
+                print(f"      {line}")
+    m["readings"] = [reading]
+    with open(args.labels, "rb") as f:                  # so anyone can check they hold the same data
+        m["made_by"] = {"tool": "annotation-qa-toolkit", "version": VERSION,
+                        "inputs": {os.path.basename(args.labels): hashlib.sha256(f.read()).hexdigest()}}
 
     if args.json:
-        with open(args.json, "w") as f:
-            json.dump(m, f, indent=2)
+        with open(args.json, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(json_safe(m), f, indent=2, ensure_ascii=False)
         if not args.quiet:
             print(f"Wrote {args.json}")
 

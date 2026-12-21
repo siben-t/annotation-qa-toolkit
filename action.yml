@@ -1,0 +1,36 @@
+name: Annotation agreement gate
+description: Fail the build unless the whole interval on Krippendorff's alpha clears your floor.
+author: Pelas AI
+branding:
+  icon: check-square
+  color: yellow
+inputs:
+  labels:
+    description: Labels file (.csv, .tsv, .jsonl or .json), one row per item and annotator.
+    required: true
+  fail-under:
+    description: The floor for alpha, for example "0.70".
+    required: true
+  args:
+    description: Any other command-line options, for example "--item-col unit --level interval".
+    default: ""
+  report:
+    description: Where to write the JSON report.
+    default: annotation-qa.json
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - shell: bash
+      run: python -m pip install --quiet pandas numpy
+    - shell: bash
+      env:
+        LABELS: ${{ inputs.labels }}
+        FLOOR: ${{ inputs.fail-under }}
+        EXTRA: ${{ inputs.args }}
+        REPORT: ${{ inputs.report }}
+        TOOL: ${{ github.action_path }}/cli.py
+      # $EXTRA is split on purpose: it is a list of options
+      run: python "$TOOL" "$LABELS" --fail-under "$FLOOR" --json "$REPORT" $EXTRA

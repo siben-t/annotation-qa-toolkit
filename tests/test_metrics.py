@@ -287,13 +287,16 @@ def test_more_items_narrow_the_interval():
     assert (large.high - large.low) < (small.high - small.low) / 2
 
 
-def test_perfect_agreement_gives_a_degenerate_interval():
-    labels = ["a", "b", "c"] * 10
-    df = long_format({"ann_1": labels, "ann_2": labels, "ann_3": labels})
-    ci = bootstrap_ci(df, fleiss_kappa, n_resamples=100, seed=0)
-    assert ci.point == pytest.approx(1.0)
-    assert ci.low == pytest.approx(1.0)
-    assert ci.high == pytest.approx(1.0)
+def test_perfect_agreement_on_a_few_items_is_not_certainty():
+    """No dispute in 12 items doesn't rule disputes out. The low end stays below 1
+    and closes in as the sample grows."""
+    def low(n):
+        rows = [(f"i{i}", a, "yes" if i % 2 else "no") for i in range(n) for a in ("a1", "a2", "a3")]
+        ci = bootstrap_ci(pd.DataFrame(rows, columns=["item_id", "annotator", "label"]),
+                          krippendorff_alpha, n_resamples=200)
+        assert ci.point == pytest.approx(1.0) and ci.high == pytest.approx(1.0)
+        return ci.low
+    assert low(12) < 0.75 < low(60) < low(600) < 1.0
 
 
 def test_ci_works_for_alpha_with_arguments():

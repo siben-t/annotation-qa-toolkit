@@ -5,6 +5,7 @@ Outputs a console report plus output/review_queue.csv and two PNG figures.
 """
 
 import os
+import textwrap
 
 import numpy as np
 import pandas as pd
@@ -18,16 +19,21 @@ CATEGORIES = ["compliant", "borderline", "violation"]
 RESAMPLES = 2000
 
 from metrics import (
+    alpha_ci,
     bootstrap_ci,
     fleiss_kappa,
     format_ci,
     interval_straddles,
+    items_to_settle,
     interpret_alpha,
     interpret_kappa,
     krippendorff_alpha,
     pairwise_kappa,
     percent_agreement,
+    rater_effect,
+    verdict,
 )
+from report import diagnose
 from report import (
     category_disagreement,
     confusion,
@@ -133,14 +139,15 @@ def main() -> None:
     print("\n" + "-" * 62)
     print("READING THE SIGNAL")
     print("-" * 62)
-    print(
-        "Disagreement here is not uniform: it clusters on one category\n"
-        "and one annotator pair. When a specific category drives the\n"
-        "splits, the usual root cause is an ambiguous guideline, not a\n"
-        "careless annotator. The fix is a guideline revision with worked\n"
-        "examples for the edge cases -- then re-measure kappa to confirm\n"
-        "the revision actually closed the gap."
-    )
+    print("A person or a rule? Leave each rater out in turn:\n")
+    print(rater_effect(df).round(3).to_string())
+    print("\n" + textwrap.fill(diagnose(df)["text"], 62))
+    ci = alpha_ci(df)
+    print("\n" + textwrap.fill(
+        f"Against a floor of 0.70 the estimate is {ci.point:.3f} and the interval starts at "
+        f"{ci.low:.3f}: {verdict(ci, 0.70)}. Settling it would take about "
+        f"{items_to_settle(ci, df['item_id'].nunique(), 0.70):,} items, so the fix is the rule "
+        "and the rater, not more labels.", 62))
 
 
 if __name__ == "__main__":

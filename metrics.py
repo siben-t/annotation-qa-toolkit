@@ -9,19 +9,55 @@ Data format (long format), as a pandas DataFrame:
     item_id   : str  -- the unit being labeled
     annotator : str  -- who labeled it
     label     : str  -- the categorical label assigned
+
+One row per (item, annotator). A rater who labeled an item twice is an error
+here, never a silent choice of one of the two labels: see `repeatability` for
+what repeated labels are good for.
+
+Agreement on data with no variation is undefined, and every function returns
+NaN for it. If all the labels are the same, raters who read each item and a
+script that always answers "compliant" look identical, so the data says
+nothing about reliability.
 """
 
+import math
+from collections import namedtuple
 from itertools import combinations
 
 import numpy as np
 import pandas as pd
 
 
+def _require_unique(df: pd.DataFrame) -> None:
+    n = int(df.duplicated(["item_id", "annotator"]).sum())
+    if n:
+        first = df[df.duplicated(["item_id", "annotator"], keep=False)].iloc[0]
+        raise ValueError(
+            f"{n} label(s) repeat an (item, annotator) pair, e.g. "
+            f"{first['item_id']} / {first['annotator']}. Keep one label per pair, "
+            f"or measure the repeats with repeatability()")
+
+
 def _pivot(df: pd.DataFrame) -> pd.DataFrame:
     """Reshape long-format labels into an items x annotators table."""
-    return df.pivot_table(
-        index="item_id", columns="annotator", values="label", aggfunc="first"
-    )
+    _require_unique(df)
+    return df.pivot(index="item_id", columns="annotator", values="label")
+
+
+def _count_table(df: pd.DataFrame, categories: list = None) -> tuple:
+    """(counts, categories): how many raters gave each item each label, as an
+    items x categories array. Items stay in order of first appearance. Items
+    with fewer than two labels carry no information about agreement and are
+    left out."""
+    _require_unique(df)
+    df = df.dropna(subset=["label"])
+    if categories is None:
+        categories = sorted(df["label"].unique())
+    code = {c: i for i, c in enumerate(categories)}
+    items, _ = pd.factorize(df["item_id"])
+    counts = np.zeros((items.max() + 1 if len(items) else 0, len(categories)))
+    np.add.at(counts, (items, df["label"].map(code).to_numpy(dtype=int)), 1.0)
+    return counts[counts.sum(axis=1) >= 2], list(categories)
 
 
 def percent_agreement(df: pd.DataFrame) -> float:
@@ -31,15 +67,11 @@ def percent_agreement(df: pd.DataFrame) -> float:
     compute the fraction of pairs that agree; average over items.
     Useful as a baseline, but always report it alongside kappa.
     """
-    table = _pivot(df)
-    per_item = []
-    for _, row in table.iterrows():
-        labels = row.dropna()
-        if len(labels) < 2:
-            continue
-        pairs = list(combinations(labels, 2))
-        per_item.append(sum(a == b for a, b in pairs) / len(pairs))
-    return float(np.mean(per_item))
+    counts, _ = _count_table(df)
+    if not len(counts):
+        return float("nan")
+    m = counts.sum(axis=1)
+    return float((((counts ** 2).sum(axis=1) - m) / (m * (m - 1))).mean())
 
 
 def cohens_kappa(labels_a: pd.Series, labels_b: pd.Series) -> float:
@@ -65,8 +97,8 @@ def cohens_kappa(labels_a: pd.Series, labels_b: pd.Series) -> float:
     freq_b = b.value_counts(normalize=True).reindex(categories, fill_value=0.0)
     p_e = float((freq_a * freq_b).sum())
 
-    if p_e == 1.0:  # degenerate case: both always use one category
-        return 1.0
+    if p_e == 1.0:  # both always use one category: nothing to measure
+        return float("nan")
     return (p_o - p_e) / (1 - p_e)
 
 
@@ -104,6 +136,7 @@ def fleiss_kappa(df: pd.DataFrame) -> float:
         P_e   = sum_j p_j^2                          chance agreement
         kappa = (P_bar - P_e) / (1 - P_e)
     """
+    _require_unique(df)
     counts = df.groupby(["item_id", "label"]).size().unstack(fill_value=0)
     raters_per_item = counts.sum(axis=1)
 
@@ -123,7 +156,7 @@ def fleiss_kappa(df: pd.DataFrame) -> float:
     p_e = float((p_j**2).sum())
 
     if p_e == 1.0:
-        return 1.0
+        return float("nan")
     return (p_bar - p_e) / (1 - p_e)
 
 
@@ -170,60 +203,61 @@ def interpret_kappa(kappa: float) -> str:
 _LEVELS = ("nominal", "ordinal", "interval")
 
 
-def _coincidence_matrix(table: pd.DataFrame, categories: list) -> np.ndarray:
-    """Coincidence matrix o_ck over an items x annotators table.
+def _scores(categories: list, n_c: np.ndarray, level: str):
+    """Where each category sits on the measurement scale. The squared distance
+    between two categories is what a disagreement between them costs.
 
-    Each unit contributes every ordered pair of its own ratings,
-    weighted by 1/(m_u - 1) so that units with many ratings do not
-    dominate units with few. Units with a single rating carry no
-    information about agreement and are skipped.
-
-        o_ck = sum_u (n_uc * n_uk - [c == k] * n_uc) / (m_u - 1)
+    interval : the numbers themselves
+    ordinal  : mid-ranks, so the distance is how much of the data lies between
+    nominal  : None; every disagreement costs the same
     """
-    index = {c: i for i, c in enumerate(categories)}
-    size = len(categories)
-    o = np.zeros((size, size), dtype=float)
-
-    for _, row in table.iterrows():
-        values = row.dropna().tolist()
-        m = len(values)
-        if m < 2:
-            continue
-        counts = np.zeros(size, dtype=float)
-        for v in values:
-            counts[index[v]] += 1.0
-        o += (np.outer(counts, counts) - np.diag(counts)) / (m - 1)
-
-    return o
+    if level == "interval":
+        try:
+            return np.array([float(c) for c in categories])
+        except (TypeError, ValueError):
+            raise ValueError("level 'interval' needs numeric labels, got "
+                             f"{[c for c in categories if not _is_number(c)][:3]}") from None
+    if level == "ordinal":
+        return np.cumsum(n_c, axis=-1) - n_c / 2.0
+    return None
 
 
-def _delta_squared(categories: list, n_c: np.ndarray, level: str) -> np.ndarray:
-    """Squared-difference matrix for the chosen measurement level.
+def _is_number(x) -> bool:
+    try:
+        float(x)
+        return True
+    except (TypeError, ValueError):
+        return False
 
-    nominal  : every disagreement costs the same
-    ordinal  : cost grows with the rank distance, weighted by how much
-               probability mass sits between the two categories
-    interval : squared numeric difference
+
+def _disagreement(counts: np.ndarray, weights: np.ndarray, categories: list,
+                  level: str) -> tuple:
+    """(observed, expected, n) for each row of `weights`, which says how often each
+    item is counted. alpha = 1 - (n - 1) * observed / expected.
+
+    Every item contributes its own rating pairs, weighted by 1 / (m - 1) so that
+    items with many ratings don't dominate. That is Krippendorff's coincidence
+    matrix, summed without building it, so a resample is one matrix product.
     """
-    size = len(categories)
-    d = np.zeros((size, size), dtype=float)
+    m = counts.sum(axis=1)
+    n_c = weights @ counts                                   # resamples x categories
+    n = n_c.sum(axis=1)
+    x = _scores(categories, n_c, level)
+    if x is None:
+        observed = weights @ ((m ** 2 - (counts ** 2).sum(axis=1)) / (m - 1))
+        return observed, n ** 2 - (n_c ** 2).sum(axis=1), n
+    x = np.broadcast_to(x, n_c.shape)
+    along = counts @ x.T                                     # items x resamples
+    pairs = (along ** 2 - counts @ (x ** 2).T) / (m - 1)[:, None]
+    square = (n_c * x ** 2).sum(axis=1)
+    observed = 2 * (square - (weights.T * pairs).sum(axis=0))
+    expected = 2 * (n * square - (n_c * x).sum(axis=1) ** 2)
+    return observed, expected, n
 
-    if level == "nominal":
-        d = 1.0 - np.eye(size)
 
-    elif level == "interval":
-        values = np.array([float(c) for c in categories], dtype=float)
-        d = (values[:, None] - values[None, :]) ** 2
-
-    elif level == "ordinal":
-        # delta(c,k) = ( sum_{g=c..k} n_g - (n_c + n_k)/2 ) ** 2
-        for i in range(size):
-            for j in range(size):
-                lo, hi = min(i, j), max(i, j)
-                between = n_c[lo:hi + 1].sum()
-                d[i, j] = (between - (n_c[i] + n_c[j]) / 2.0) ** 2
-
-    return d
+def _alpha(observed, expected, n) -> np.ndarray:
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(expected > 1e-12, 1 - (n - 1) * observed / expected, np.nan)
 
 
 def krippendorff_alpha(
@@ -256,39 +290,22 @@ def krippendorff_alpha(
     Those cutoffs are for content analysis; a safety-critical labeling
     task deserves a higher bar than a topical tagging task.
     """
+    counts, categories = _alpha_table(df, level, categories)
+    if not len(counts):
+        return float("nan")
+    return float(_alpha(*_disagreement(counts, np.ones((1, len(counts))), categories, level))[0])
+
+
+def _alpha_table(df: pd.DataFrame, level: str, categories: list) -> tuple:
     if level not in _LEVELS:
         raise ValueError(f"level must be one of {_LEVELS}, got {level!r}")
-
-    table = _pivot(df)
-
-    if categories is None:
-        categories = sorted(df["label"].dropna().unique())
-    else:
-        observed = set(df["label"].dropna().unique())
-        missing = observed - set(categories)
+    if categories is not None:
+        missing = set(df["label"].dropna().unique()) - set(categories)
         if missing:
             raise ValueError(
                 f"labels present in the data but absent from `categories`: "
-                f"{sorted(missing)}"
-            )
-
-    o = _coincidence_matrix(table, list(categories))
-    n_c = o.sum(axis=1)
-    n = n_c.sum()
-
-    if n < 2:
-        return float("nan")
-
-    d = _delta_squared(list(categories), n_c, level)
-
-    observed_disagreement = float((o * d).sum())
-    expected_disagreement = float((np.outer(n_c, n_c) * d).sum())
-
-    if expected_disagreement == 0.0:
-        # Every annotation is in one category: no variance to explain.
-        return 1.0
-
-    return 1.0 - (n - 1) * observed_disagreement / expected_disagreement
+                f"{sorted(missing, key=str)}")
+    return _count_table(df, categories)
 
 
 def interpret_alpha(alpha: float) -> str:
@@ -316,8 +333,15 @@ def interpret_alpha(alpha: float) -> str:
 # people looking at the same thing. Resampling annotations independently
 # would break that structure and produce intervals that are too narrow --
 # the classic mistake when bootstrapping clustered data.
-
-from collections import namedtuple
+#
+# The bootstrap has a blind spot, and it sits where gates are set. When few
+# items are in dispute (a small sample, rare categories, high agreement) many
+# resamples contain no dispute at all, and the low end comes out too high. With
+# 60 items, two raters, a true alpha of 0.90 and one dominant category, the low
+# end of a "95%" percentile interval was above the truth in 34% of simulated
+# datasets, not 2.5%. So for alpha and Fleiss' kappa the low end is the lower of
+# two bounds: the bootstrap's, and the one implied by an exact binomial limit on
+# the share of items in dispute. validation/coverage.py measures both.
 
 BootstrapCI = namedtuple(
     "BootstrapCI", "point low high confidence n_resamples n_failed"
@@ -383,15 +407,16 @@ def bootstrap_ci(
         large n_failed means the interval rests on fewer draws than requested,
         so it is reported rather than hidden.
 
-    Honest limitation: this is the percentile method. For a bounded, skewed
-    statistic like kappa near 1.0 it can be mildly biased, and BCa would be
-    the better choice. For the decision this actually supports -- "is my
-    interval wide enough that I shouldn't trust the third decimal" -- the
-    difference does not matter. When it does matter, say so rather than
-    reporting a tighter number than the data earns.
+    `krippendorff_alpha` and `fleiss_kappa` go to a faster routine whose low end
+    also holds when few items are in dispute (see the note above). Any other
+    statistic gets the plain percentile method, which does not.
     """
     if not 0 < confidence < 1:
         raise ValueError(f"confidence must be in (0, 1), got {confidence}")
+    if statistic is krippendorff_alpha:
+        return alpha_ci(df, n_resamples=n_resamples, confidence=confidence, seed=seed)
+    if statistic is fleiss_kappa:
+        return _kappa_ci(df, n_resamples, confidence, seed)
 
     df = df.reset_index(drop=True)
     row_blocks, sizes = _index_by_item(df)
@@ -420,6 +445,216 @@ def bootstrap_ci(
     low, high = np.quantile(values, [tail, 1.0 - tail])
     return BootstrapCI(point, float(low), float(high),
                        confidence, n_resamples, failed)
+
+
+# --- alpha and kappa: the same bootstrap as weights on the count table ------
+
+def _draws(n_items: int, n_resamples: int, seed: int, limit: int = 4_000_000):
+    """How often each item is drawn in each resample, in blocks that fit in memory."""
+    rng = np.random.default_rng(seed)
+    block = max(1, min(n_resamples, limit // max(n_items, 1)))
+    for start in range(0, n_resamples, block):
+        size = min(block, n_resamples - start)
+        picks = rng.integers(0, n_items, size=(size, n_items))
+        weights = np.zeros((size, n_items))
+        np.add.at(weights, (np.repeat(np.arange(size), n_items), picks.ravel()), 1.0)
+        yield weights
+
+
+def _binomial_upper(x: int, n: int, tail: float) -> float:
+    """Exact (Clopper-Pearson) upper limit for a proportion: the p at which seeing
+    x or fewer out of n has probability `tail`."""
+    if x >= n:
+        return 1.0
+
+    def at_most_x(p: float) -> float:
+        logs = [math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1)
+                + i * math.log(p) + (n - i) * math.log1p(-p) for i in range(x + 1)]
+        top = max(logs)
+        return math.exp(top) * sum(math.exp(v - top) for v in logs)
+
+    low, high = x / n, 1.0
+    for _ in range(60):
+        mid = (low + high) / 2
+        low, high = (mid, high) if 0 < mid < 1 and at_most_x(mid) > tail else (low, mid)
+    return high
+
+
+def _low_from_disputed_items(counts, categories, level, tail, finite=True) -> float:
+    """The low end implied by the exact upper limit on the share of items in dispute."""
+    n_items, one = len(counts), np.ones((1, len(counts)))
+    per_item = np.array([_disagreement(counts, one, categories, level)[0][0]])
+    observed, expected, n = (float(v[0]) for v in _disagreement(counts, one, categories, level))
+    disputed = int(((counts > 0).sum(axis=1) > 1).sum())
+    if expected <= 1e-12:
+        return float("nan")
+    if disputed:
+        cost = float(per_item[0]) / disputed            # what a disputed item costs here
+    else:                                               # none yet: price one dissenting rater
+        n_c = counts.sum(axis=0)
+        cost = 2 * expected / (n ** 2 - (n_c ** 2).sum())
+    worst = _binomial_upper(disputed, n_items, tail) * n_items * cost
+    return 1.0 - (n - 1 if finite else n) * worst / expected
+
+
+def _interval(counts, categories, level, n_resamples, confidence, seed, finite=True) -> BootstrapCI:
+    def value(weights):
+        observed, expected, n = _disagreement(counts, weights, categories, level)
+        return _alpha(observed, expected, n + (0 if finite else 1))
+
+    nan = float("nan")
+    if not len(counts):
+        return BootstrapCI(nan, nan, nan, confidence, n_resamples, n_resamples)
+    point = float(value(np.ones((1, len(counts))))[0])
+    if point != point:                                  # no variation: nothing to resample
+        return BootstrapCI(nan, nan, nan, confidence, n_resamples, n_resamples)
+    values = np.concatenate([value(w) for w in _draws(len(counts), n_resamples, seed)])
+    kept = values[~np.isnan(values)]
+    tail = (1.0 - confidence) / 2.0
+    low, high = np.quantile(kept, [tail, 1.0 - tail]) if len(kept) else (nan, 1.0)
+    exact = _low_from_disputed_items(counts, categories, level, tail, finite)
+    return BootstrapCI(point, float(np.nanmin([low, exact])), float(high), confidence,
+                       n_resamples, int(len(values) - len(kept)))
+
+
+def alpha_ci(df: pd.DataFrame, level: str = "nominal", categories: list = None,
+             n_resamples: int = 2000, confidence: float = 0.95, seed: int = 0) -> BootstrapCI:
+    """Interval for Krippendorff's alpha, resampled by item. `n_failed` counts the
+    resamples in which every label was the same, so alpha was undefined."""
+    if not 0 < confidence < 1:
+        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
+    counts, categories = _alpha_table(df, level, categories)
+    return _interval(counts, categories, level, n_resamples, confidence, seed)
+
+
+def _kappa_ci(df, n_resamples, confidence, seed) -> BootstrapCI:
+    fleiss_kappa(df)                                    # raises on an unbalanced panel
+    counts, categories = _count_table(df)
+    return _interval(counts, categories, "nominal", n_resamples, confidence, seed, finite=False)
+
+
+# ---------------------------------------------------------------------------
+# What the interval means for a decision
+# ---------------------------------------------------------------------------
+
+def verdict(ci: BootstrapCI, floor: float) -> str:
+    """verified     the whole interval clears the floor
+       blocked      the estimate itself is below it
+       not settled  the estimate clears it and the interval does not
+       undefined    there is nothing to measure"""
+    if np.isnan(ci.point) or np.isnan(ci.low):
+        return "undefined"
+    if ci.low >= floor:
+        return "verified"
+    return "blocked" if ci.point < floor else "not settled"
+
+
+def items_to_settle(ci: BootstrapCI, n_items: int, floor: float, power: float = 0.8):
+    """Roughly how many items it takes for the interval to clear `floor`, if the
+    agreement stays what it is: 0 when it already does, None when no number will,
+    because the estimate is not above the floor.
+
+    Half-widths shrink with the square root of the sample. `power` is the chance
+    that a sample of that size does the job. A very large answer is a finding:
+    agreement that sits on the floor is fixed by a better rule, not by more labels.
+    """
+    state = verdict(ci, floor)
+    if state == "verified":
+        return 0
+    if state != "not settled" or ci.point <= floor:
+        return None
+    reach = (_normal_quantile(1 - (1 - ci.confidence) / 2) + _normal_quantile(power)) \
+        / _normal_quantile(1 - (1 - ci.confidence) / 2)
+    return int(math.ceil(n_items * (reach * (ci.point - ci.low) / (ci.point - floor)) ** 2))
+
+
+def _normal_quantile(p: float) -> float:
+    low, high = -10.0, 10.0
+    for _ in range(80):
+        mid = (low + high) / 2
+        low, high = (mid, high) if 0.5 * (1 + math.erf(mid / math.sqrt(2))) < p else (low, mid)
+    return high
+
+
+# ---------------------------------------------------------------------------
+# Where the disagreement comes from: a person or a rule
+# ---------------------------------------------------------------------------
+
+def rater_effect(df: pd.DataFrame, level: str = "nominal", categories: list = None,
+                 n_resamples: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """Alpha with each rater left out, and how much that gains.
+
+    One rater out of step gives a large gain when that rater leaves. An ambiguous
+    rule gives none, because the others still split. The interval on the gain is a
+    paired bootstrap (the same items drawn for both alphas), widened for having
+    looked at every rater. Needs three raters: with two, nobody can say which one
+    is out of step.
+    """
+    raters = sorted(df["annotator"].unique(), key=str)
+    if len(raters) < 3:
+        raise ValueError("rater_effect needs at least three raters")
+    _, categories = _alpha_table(df, level, categories)
+    _require_unique(df)
+    labels = df.dropna(subset=["label"])
+    items, names = pd.factorize(labels["item_id"])
+    code = labels["label"].map({c: i for i, c in enumerate(categories)}).to_numpy(dtype=int)
+
+    def table(rows):
+        counts = np.zeros((len(names), len(categories)))
+        np.add.at(counts, (items[rows], code[rows]), 1.0)
+        return np.where(counts.sum(axis=1, keepdims=True) >= 2, counts, 0.0)
+
+    def alpha_of(counts, weights):
+        use = counts.sum(axis=1) >= 2
+        return _alpha(*_disagreement(counts[use], weights[:, use], categories, level))
+
+    who = labels["annotator"].to_numpy()
+    full = table(np.ones(len(labels), bool))
+    without = {r: table(who != r) for r in raters}
+    one = np.ones((1, len(names)))
+    base = float(alpha_of(full, one)[0])
+    gains = {r: [] for r in raters}
+    for weights in _draws(len(names), n_resamples, seed):
+        whole = alpha_of(full, weights)
+        for r in raters:
+            gains[r].append(alpha_of(without[r], weights) - whole)
+    tail = 0.025 / len(raters)
+    rows = []
+    for r in raters:
+        draws = np.concatenate(gains[r])
+        draws = draws[~np.isnan(draws)]
+        low, high = np.quantile(draws, [tail, 1 - tail]) if len(draws) else (np.nan, np.nan)
+        alone = float(alpha_of(without[r], one)[0])
+        rows.append({"rater": r, "n_labels": int((who == r).sum()), "alpha_without": alone,
+                     "gain": alone - base, "gain_low": float(low), "gain_high": float(high)})
+    return pd.DataFrame(rows).set_index("rater").sort_values("gain", ascending=False)
+
+
+def category_alpha(df: pd.DataFrame, n_resamples: int = 2000, seed: int = 0) -> pd.DataFrame:
+    """Alpha for each category against all the others, weakest first: how reliably
+    raters recognise that one category, corrected for how common it is."""
+    rows = []
+    for c in sorted(df["label"].dropna().unique(), key=str):
+        ci = alpha_ci(df.assign(label=np.where(df["label"] == c, "this", "other")),
+                      n_resamples=n_resamples, seed=seed)
+        rows.append({"category": c, "n_labels": int((df["label"] == c).sum()),
+                     "alpha": ci.point, "low": ci.low, "high": ci.high})
+    return pd.DataFrame(rows).set_index("category").sort_values("alpha")
+
+
+def repeatability(df: pd.DataFrame) -> pd.DataFrame:
+    """Does each rater agree with themselves? For raters who labeled the same item
+    more than once: the share of repeats that match, with alpha over the repeats.
+    Two raters can't agree with each other more than each agrees with themselves."""
+    d = df.assign(turn=df.groupby(["item_id", "annotator"]).cumcount())
+    rows = []
+    for rater, g in d.groupby("annotator"):
+        turns = g.rename(columns={"annotator": "_", "turn": "annotator"})
+        again = turns[turns.groupby("item_id")["annotator"].transform("size") > 1]
+        if len(again):
+            rows.append({"rater": rater, "n_items": int(again["item_id"].nunique()),
+                         "same_label": percent_agreement(again), "alpha": krippendorff_alpha(again)})
+    return pd.DataFrame(rows, columns=["rater", "n_items", "same_label", "alpha"]).set_index("rater")
 
 
 def format_ci(ci: BootstrapCI, decimals: int = 3) -> str:
