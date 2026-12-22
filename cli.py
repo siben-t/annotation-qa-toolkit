@@ -25,6 +25,7 @@ A check that could not run never looks like one that passed.
 import argparse
 import csv
 import hashlib
+import io
 import json
 import os
 import re
@@ -104,21 +105,41 @@ def as_text(value):
     return re.sub(r"^(-?\d+)\.0+$", r"\1", str(value).strip()) or None
 
 
+def cells(text: str, sep: str) -> list:
+    """The rows of a table, by the usual quoting rules and strictly: a quote that never closes
+    would swallow every row after it. One that closes some lines further on does the same more
+    quietly, and shows: every line it swallowed is a whole row as it stands. Tab-separated files
+    are often written without quoting, so there a quote may be just a quote."""
+    lines = [x for x in re.split(r"\r\n|\r|\n", text) if x.strip()]
+    plain = [line.split(sep) for line in lines]
+    whole = len(plain[0]) > 1 and len({len(r) for r in plain}) == 1 if plain else False
+    reader, rows, last = csv.reader(io.StringIO(text, newline=""), delimiter=sep, strict=True), [], 0
+    try:
+        for row in reader:
+            if whole and any(row) and reader.line_num - last > 1:
+                raise csv.Error(f"a quote opens there and closes on line {reader.line_num}, with whole rows in between")
+            last = reader.line_num
+            rows.append(row)
+    except csv.Error as exc:
+        if whole and sep == "\t":
+            return plain
+        raise ValueError(f"line {last + 1}: {exc}") from None
+    return [r for r in rows if any(r)]
+
+
 def read_cells(path: str, sep: str, encoding: str) -> pd.DataFrame:
-    """Every cell as text. Strict, because the usual readers guess: a comma that lost its quotes
-    moves the rest of the row one column on, pandas takes a cell too many for an index, and a
-    quote that never closes swallows every row after it."""
+    """Every cell as text. pandas would take a cell too many for an index, and a comma that lost its
+    quotes moves the rest of its row one column on: both are errors here."""
     with open(path, encoding=encoding, newline="") as f:
-        table = csv.reader(f, delimiter=sep, strict=True)
-        names, rows = next(table, []), []
-        twice = sorted({c for c in names if c and names.count(c) > 1})
-        if twice:
-            raise ValueError(f"two columns are called {twice[0]!r}")
-        for row in table:
-            if any(row[len(names):]):
-                raise ValueError(f"line {table.line_num} has {len(row)} cells under {len(names)} column names")
-            if any(row):
-                rows.append(row[:len(names)] + [""] * (len(names) - len(row)))
+        table = cells(f.read(), sep)
+    names, rows = table[0] if table else [], []
+    twice = sorted({c for c in names if c and names.count(c) > 1})
+    if twice:
+        raise ValueError(f"two columns are called {twice[0]!r}")
+    for n, row in enumerate(table[1:], 1):
+        if any(row[len(names):]):
+            raise ValueError(f"row {n} has {len(row)} cells under {len(names)} column names")
+        rows.append(row[:len(names)] + [""] * (len(names) - len(row)))
     return pd.DataFrame(rows, columns=names, dtype=object)
 
 

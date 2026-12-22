@@ -23,7 +23,7 @@ answers the three questions that decide what happens next:
 pip install -r requirements.txt
 python make_example_data.py   # writes data/example_labels.csv
 python demo.py                # console report + output/ artifacts
-python -m pytest tests/ -q    # 75 tests
+python -m pytest tests/ -q    # 77 tests
 ```
 
 Or point it straight at your own data, no code changes:

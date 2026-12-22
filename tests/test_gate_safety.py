@@ -113,6 +113,21 @@ def test_a_quote_that_never_closes_does_not_swallow_the_rest(tmp_path):
     assert run(tmp_path / "l.csv", "--fail-under", 0.1) == 2
 
 
+def test_nor_does_one_that_closes_further_on(tmp_path):
+    lines = [f"{i},{a},{'xy'[i % 2]}" for i in range(50) for a in "AB"]
+    lines[20], lines[60] = lines[20].replace(",A,", ',"A,'), lines[60].replace(",A,", ',A",')
+    (tmp_path / "l.csv").write_text("item_id,annotator,label\n" + "\n".join(lines) + "\n")
+    assert run(tmp_path / "l.csv") == 2                                     # by the letter of the rules: forty rows in one cell
+
+
+def test_quotes_that_belong(tmp_path):
+    rows = 'item_id,annotator,label,note\n1,A,x,"two\nlines, and a ""word"""\n1,B,x,plain\n2,A,y,5 "or so"\n2,B,x,\n'
+    (tmp_path / "l.csv").write_text(rows)
+    (tmp_path / "l.tsv").write_text('item_id\tannotator\tlabel\tnote\n1\tA\tx\t"Yes" is the answer\n1\tB\tx\t"\n2\tA\ty\t\n2\tB\tx\tok"\n')
+    for name in ("l.csv", "l.tsv"):                                         # Google Sheets doesn't quote a .tsv
+        assert len(cli.load_labels(str(tmp_path / name), *COLUMNS)) == 4
+
+
 def test_trailing_commas_and_pandas_numbers_are_harmless(tmp_path):
     for name, text in (("a.csv", "item_id,annotator,label\n1,A,1,\n1,B,1.0,\n2.0,A,2,\n2,B,2,\n"),
                        ("b.csv", ",item_id,annotator,label\n0,1,A,1\n1,1,B,1\n2,2,A,2\n3,2,B,2\n")):

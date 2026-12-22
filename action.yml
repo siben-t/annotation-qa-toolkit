@@ -12,7 +12,7 @@ inputs:
     description: The floor for alpha, for example "0.70".
     required: true
   args:
-    description: Any other command-line options, for example "--item-col unit --level interval".
+    description: Any other command-line options, for example "--item-col unit --level interval --scale 1 5".
     default: ""
   report:
     description: Where to write the JSON report.
