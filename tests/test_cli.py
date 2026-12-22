@@ -153,3 +153,28 @@ def test_review_queue_and_figures_are_written(tmp_path):
     assert queue.exists() and queue.read_text().startswith("item_id")
     assert (figs / "pairwise_kappa.png").exists()
     assert (figs / "category_consensus.png").exists()
+
+
+def test_two_raters_get_a_kappa_with_its_interval(tmp_path):
+    src, out = tmp_path / "two.csv", tmp_path / "o.json"
+    rows = [f"i{i},{who},{'yes' if (i + (who == 'b' and i % 10 == 0)) % 2 else 'no'}" for i in range(60) for who in "ab"]
+    src.write_text("\n".join(["item_id,annotator,label"] + rows) + "\n")
+    assert run([str(src), "--quiet", "--fail-under", "0.50", "--json", str(out)]) == cli.EXIT_OK
+    data = json.loads(out.read_text())
+    alpha, kappa = data["readings"]
+    assert (alpha["check"], kappa["check"]) == ("Krippendorff's alpha", "Cohen's kappa") and "fails" not in kappa
+    assert kappa["value"] == pytest.approx(0.8) and kappa["low"] < 0.75 and kappa["state"] == "reported"
+    assert data["pairwise_ci"]["a & b"]["kappa"] == kappa["value"]
+
+
+def test_three_raters_get_an_interval_for_every_pair(tmp_path):
+    out = tmp_path / "o.json"
+    run([LABELS, "--quiet", "--json", str(out)])
+    data = json.loads(out.read_text())
+    assert list(data["pairwise_ci"]) == ["ann_2 & ann_3", "ann_1 & ann_3", "ann_1 & ann_2"] and len(data["readings"]) == 1
+
+
+def test_a_floor_given_twice_is_an_error(capsys):
+    with pytest.raises(SystemExit) as e:
+        run([LABELS, "--fail-under", "0.70", "--quiet", "--fail-under", "0.10"])
+    assert e.value.code == cli.EXIT_BAD_INPUT and "twice" in capsys.readouterr().err

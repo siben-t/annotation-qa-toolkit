@@ -6,7 +6,7 @@
      Each should be 2.5%. A gate opens on the low end, so the first is the rate of false passes.
 
     pip install krippendorff statsmodels scikit-learn
-    python validation/check.py            under two minutes; exit 1 if anything is off
+    python validation/check.py            about two minutes; exit 1 if anything is off
 """
 
 import os
@@ -16,7 +16,8 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from metrics import _alpha, _disagreement, _draws, _interval, cohens_kappa, fleiss_kappa, krippendorff_alpha
+from metrics import (_alpha, _disagreement, _draws, _interval, cohen_ci, cohens_kappa, fleiss_kappa,  # noqa: E402
+                     krippendorff_alpha)
 
 
 faults = []
@@ -56,6 +57,14 @@ def shared_label(mix: tuple, alpha: float):
     def draw(rng, n: int) -> np.ndarray:
         base = rng.choice(len(mix), n, p=mix)[:, None]
         return np.where(rng.random(n)[:, None] < alpha, base, rng.choice(len(mix), (n, 2), p=mix))
+    return draw
+
+
+def shared_by(raters: int, mix: tuple, kappa: float):
+    """The same for more raters: each sees the item's category often enough for this kappa in every pair."""
+    def draw(rng, n: int) -> np.ndarray:
+        base = rng.choice(len(mix), n, p=mix)[:, None]
+        return np.where(rng.random((n, raters)) < kappa ** 0.5, base, rng.choice(len(mix), (n, raters), p=mix))
     return draw
 
 
@@ -108,7 +117,36 @@ def false_passes(datasets: int = 1000, resamples: int = 400) -> None:
                 faults.append(f"{level}, {raters} raters, {words}, {items} items")
 
 
+def kappas(datasets: int = 1000, resamples: int = 400) -> None:
+    """The same for Cohen's kappa of a pair and Fleiss' kappa of three."""
+    print("\n| Statistic | Labels | Items | True kappa | Plain bootstrap: low end too high | This toolkit | Its high end too low |")
+    print("|---|---|---:|---:|---:|---:|---:|")
+    for mix, words in ((THIRDS, "even thirds"), (RARE, "90 / 8 / 2")):
+        for name, raters in (("Cohen's kappa", 2), ("Fleiss' kappa", 3)):
+            for truth in (0.7, 0.9):
+                for items in (60, 200):
+                    draw, rng, used, plain, ours, over = shared_by(raters, mix, truth), np.random.default_rng(items), 0, 0, 0, 0
+                    for i in range(datasets):
+                        labels = draw(rng, items)
+                        if raters == 2:
+                            ci = cohen_ci(pd.Series(labels[:, 0]), pd.Series(labels[:, 1]), resamples, 0.95, i)
+                        else:
+                            counts = np.stack([(labels == c).sum(axis=1) for c in range(len(mix))], axis=1).astype(float)
+                            ci = _interval(counts, list(range(len(mix))), "nominal", resamples, 0.95, i, finite=False)
+                        if ci.point != ci.point:
+                            continue
+                        used += 1
+                        plain += ci.resampled_low > truth
+                        ours += ci.low > truth
+                        over += ci.high < truth
+                    print(f"| {name} | {words} | {items} | {truth:.2f} | {plain / used:.1%} | {ours / used:.1%} "
+                          f"| {over / used:.1%} |", flush=True)
+                    if max(ours, over) > 0.045 * used:
+                        faults.append(f"{name}, {words}, {items} items, {truth}")
+
+
 if __name__ == "__main__":
     against_references()
     false_passes()
+    kappas()
     sys.exit("\n" + "\n".join(faults) if faults else 0)

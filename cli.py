@@ -43,6 +43,7 @@ from metrics import (
     interpret_kappa,
     items_to_settle,
     krippendorff_alpha,
+    pairwise_ci,
     pairwise_kappa,
     percent_agreement,
     repeatability,
@@ -55,8 +56,27 @@ from report import (
     review_queue,
 )
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 EXIT_OK, EXIT_BELOW_THRESHOLD, EXIT_BAD_INPUT = 0, 1, 2
+
+
+class _Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        given = namespace.__dict__.setdefault("_given", set())
+        if option_string and self.dest in given:
+            parser.error(f"{option_string} is given twice, and only one would be used")
+        given.add(self.dest)
+        setattr(namespace, self.dest, values)
+
+
+class Parser(argparse.ArgumentParser):
+    """An option given twice is an error. argparse goes by the last one without a word, and a
+    gate with two floors would be read at the lower one as often as not."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for name in (None, "store"):
+            self.register("action", name, _Once)
 
 
 def bad_input(message: str):
@@ -325,7 +345,7 @@ def main(argv=None) -> int:
 
 
 def _main(argv=None) -> int:
-    p = argparse.ArgumentParser(
+    p = Parser(
         prog="annotation-qa",
         description="Chance-corrected agreement and disagreement diagnostics "
                     "for categorical annotation data.",
@@ -419,6 +439,8 @@ def _main(argv=None) -> int:
     if m["krippendorff_alpha"] == m["krippendorff_alpha"]:
         m["pairwise_kappa"] = pairwise_kappa(df).to_dict()
         if not args.no_ci:
+            pairs = pairwise_ci(df, args.resamples, seed=args.seed)
+            m["pairwise_ci"] = pairs.to_dict("index")
             per_category = category_alpha(df, n_resamples=args.resamples, seed=args.seed)
             m["category_alpha"] = per_category.to_dict("index")
             m["diagnosis"] = diagnose(df, args.level, categories, args.resamples, args.seed)
@@ -426,6 +448,8 @@ def _main(argv=None) -> int:
             print("\nPairwise Cohen's kappa:")
             print(pairwise_kappa(df).round(3).to_string())
             if not args.no_ci:
+                print("\nWith its 95% interval, weakest pair first:")
+                print(pairs.head(10).round(3).to_string())
                 print("\nAlpha for each category against the rest (weakest first):")
                 print(per_category.round(3).to_string())
                 print(f"\nA person or a rule?  {m['diagnosis']['text']}")
@@ -472,6 +496,12 @@ def _main(argv=None) -> int:
             for line in explain(state, need, m["n_items"], floor):
                 print(f"      {line}")
     m["readings"] = [reading]
+    if m["n_annotators"] == 2 and m.get("pairwise_ci"):     # the number a customer with two raters asks for
+        (pair, k), = m["pairwise_ci"].items()
+        m["readings"].append({**reading, "check": "Cohen's kappa", "subject": f"{pair}, {k['items']} items", "value": k["kappa"],
+                              "low": k["low"], "high": k["high"], "limit": None, "n": k["items"], "note": "", "state": "reported"})
+        for key in ("to_settle", "fails"):
+            m["readings"][-1].pop(key, None)
     with open(args.labels, "rb") as f:                  # so anyone can check they hold the same data
         m["made_by"] = {"tool": "annotation-qa-toolkit", "version": VERSION,
                         "inputs": {os.path.basename(args.labels): hashlib.sha256(f.read()).hexdigest()}}

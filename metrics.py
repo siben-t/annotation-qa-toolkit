@@ -92,7 +92,7 @@ def cohens_kappa(labels_a: pd.Series, labels_b: pd.Series) -> float:
 
     p_o = float((a.values == b.values).mean())
 
-    categories = sorted(set(a) | set(b))
+    categories = sorted(set(a) | set(b), key=str)
     freq_a = a.value_counts(normalize=True).reindex(categories, fill_value=0.0)
     freq_b = b.value_counts(normalize=True).reindex(categories, fill_value=0.0)
     p_e = float((freq_a * freq_b).sum())
@@ -118,6 +118,19 @@ def pairwise_kappa(df: pd.DataFrame) -> pd.DataFrame:
         out.loc[a, b] = k
         out.loc[b, a] = k
     return out
+
+
+def pairwise_ci(df: pd.DataFrame, n_resamples: int = 2000, confidence: float = 0.95, seed: int = 0,
+                weakest: int = 30) -> pd.DataFrame:
+    """Cohen's kappa for the weakest pairs of annotators, with its interval, weakest first."""
+    table = _pivot(df)
+    found = [(cohens_kappa(table[a], table[b]), i, a, b) for i, (a, b) in enumerate(combinations(table.columns, 2))]
+    out = []
+    for _, _, a, b in sorted(x for x in found if x[0] == x[0])[:weakest]:
+        ci = cohen_ci(table[a], table[b], n_resamples, confidence, seed)
+        out.append({"pair": f"{a} & {b}", "items": int((table[a].notna() & table[b].notna()).sum()),
+                    "kappa": ci.point, "low": ci.low, "high": ci.high})
+    return pd.DataFrame(out, columns=["pair", "items", "kappa", "low", "high"]).set_index("pair")
 
 
 def fleiss_kappa(df: pd.DataFrame) -> float:
@@ -413,8 +426,9 @@ def bootstrap_ci(
         so it is reported rather than hidden.
 
     `krippendorff_alpha` and `fleiss_kappa` go to a faster routine whose low end
-    also holds when few items are in dispute (see the note above). Any other
-    statistic gets the plain percentile method, which does not.
+    also holds when few items are in dispute (see the note above), and `cohen_ci`
+    is the same for a pair. Any other statistic gets the plain percentile method,
+    which does not.
     """
     if not 0 < confidence < 1:
         raise ValueError(f"confidence must be in (0, 1), got {confidence}")
@@ -573,6 +587,50 @@ def _check_scale(scale, level: str, categories: list) -> None:
     outside = [c for c in categories if not low <= float(c) <= high]
     if outside:
         raise ValueError(f"labels outside the scale {low:g} to {high:g}: {outside[:5]}")
+
+
+def cohen_ci(labels_a: pd.Series, labels_b: pd.Series, n_resamples: int = 2000, confidence: float = 0.95,
+             seed: int = 0) -> BootstrapCI:
+    """Interval for Cohen's kappa of two annotators, from the same two bounds as alpha's: the
+    bootstrap over items, and exact limits on how often the two part ways. With twenty items and
+    not one split, the bootstrap alone would say 1.000 to 1.000."""
+    if not 0 < confidence < 1:
+        raise ValueError(f"confidence must be in (0, 1), got {confidence}")
+    both = labels_a.notna().to_numpy() & labels_b.notna().to_numpy()
+    nan, n = float("nan"), int(both.sum())
+    at, kinds = pd.factorize(np.concatenate([labels.to_numpy(dtype=object)[both] for labels in (labels_a, labels_b)]))
+    nothing = BootstrapCI(nan, nan, nan, confidence, n_resamples, n_resamples)
+    if len(kinds) < 2:                                  # no item in common, or one label only
+        return nothing
+    pairs, times = np.unique(np.stack([at[:n], at[n:]]), axis=1, return_counts=True)
+    said_a, said_b = (np.eye(len(kinds))[side] if len(kinds) <= 50 else None for side in pairs)
+
+    def totals(weights, side, shown):                   # how often each label was used, in each resample
+        if shown is not None:
+            return weights @ shown
+        out = np.zeros((len(weights), len(kinds)))
+        np.add.at(out.T, side, weights.T)
+        return out
+
+    def value(weights):
+        by_chance = (totals(weights, pairs[0], said_a) * totals(weights, pairs[1], said_b)).sum(axis=1) / n ** 2
+        same = weights[:, pairs[0] == pairs[1]].sum(axis=1) / n
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(by_chance < 1 - 1e-12, (same - by_chance) / (1 - by_chance), nan), 1 - by_chance
+
+    point, room = (float(x[0]) for x in value(times[None].astype(float)))
+    if point != point:
+        return nothing
+    rng, block = np.random.default_rng(seed), max(1, 4_000_000 // len(times))
+    values = np.concatenate([value(rng.multinomial(n, times / n, size=min(block, n_resamples - start)).astype(float))[0]
+                             for start in range(0, n_resamples, block)])
+    kept, tail = values[~np.isnan(values)], (1.0 - confidence) / 2.0
+    low, high = np.quantile(kept, [tail, 1.0 - tail]) if len(kept) else (nan, nan)
+    split = int(times[pairs[0] != pairs[1]].sum())
+    exact_low = 1 - _binomial_upper(split, n, tail) / room
+    exact_high = 1 - (1 - _binomial_upper(n - split, n, tail)) / room
+    return BootstrapCI(point, max(-1.0, float(np.nanmin([low, exact_low]))), min(1.0, float(np.nanmax([high, exact_high]))),
+                       confidence, n_resamples, int(len(values) - len(kept)), float(low))
 
 
 def _kappa_ci(df, n_resamples, confidence, seed) -> BootstrapCI:

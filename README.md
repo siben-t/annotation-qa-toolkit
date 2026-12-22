@@ -25,7 +25,7 @@ answers the three questions that decide what happens next:
 pip install -r requirements.txt
 python make_example_data.py   # writes data/example_labels.csv
 python demo.py                # console report + output/ artifacts
-python -m pytest tests/ -q    # 78 tests
+python -m pytest tests/ -q    # 85 tests
 ```
 
 Or point it straight at your own data, no code changes:
@@ -50,7 +50,7 @@ report surfaces the pattern the data was built to contain:
 - Krippendorff's α agrees with κ on the complete panel, and keeps working
   when ~9% of the annotations are removed at random — the point at which Fleiss' κ
   refuses to score at all
-- the pairwise κ heatmap isolates which annotator is diverging
+- pairwise κ, with an interval for each pair, isolates which annotator is diverging
 - consensus-by-category shows the disagreement clustering on `borderline`
 - the ann_1 × ann_3 confusion table shows a directional
   `borderline → violation` trade, not random noise
@@ -74,7 +74,7 @@ that is ann_3 or chance.
 
 | File | Purpose |
 |---|---|
-| `metrics.py` | percent agreement, Cohen's κ, pairwise κ matrix, Fleiss' κ, Krippendorff's α; intervals (`alpha_ci`), `verdict`, `items_to_settle`, `rater_effect`, `category_alpha`, `repeatability` |
+| `metrics.py` | percent agreement, Cohen's κ, pairwise κ matrix, Fleiss' κ, Krippendorff's α; intervals (`alpha_ci`, `cohen_ci`, `pairwise_ci`), `verdict`, `items_to_settle`, `rater_effect`, `category_alpha`, `repeatability` |
 | `report.py` | `diagnose` (a person or a rule), `disagreement_sources`, item-level consensus, review queue, confusion tables, plots |
 | `cli.py` | command-line entry point — runs on any labels CSV, JSON out, CI gating |
 | `demo.py` | end-to-end run on the example data |
@@ -103,7 +103,7 @@ policy tiers, image artifact severity, preference buckets.
 
 | Situation | Use |
 |---|---|
-| Two annotators, complete data | Cohen's κ |
+| Two annotators, complete data | Cohen's κ, with `cohen_ci` |
 | Which annotator is diverging | pairwise κ matrix |
 | 3+ annotators, every item labeled the same number of times | Fleiss' κ |
 | Annotators skipped items, joined late, or left | **Krippendorff's α** |
@@ -175,6 +175,10 @@ dispute can be, including the kind that never came up. The high end is built the
 | ordinal | 2 | a step off 10%, far off 1% | 200 | 0.91 | 9.1% | 0.0% |
 | interval | 2 | a step off 10%, far off 1% | 60 | 0.91 | **27.6%** | 0.0% |
 | interval | 3 | a step off 10%, far off 1% | 200 | 0.91 | 6.9% | 0.5% |
+
+The κ intervals are built and tested the same way. For Cohen's κ of a pair with one dominant
+category and 60 items, the plain bootstrap is above the true 0.90 in 35.9% of datasets and this one
+in none. Over 16 settings for Cohen's and Fleiss' κ, the worst end is wrong 3.0% of the time.
 
 The price is an interval that is cautious on small, lopsided samples and on scales, where
 one rater at the wrong end costs more than ten who are a step off. For a gate that is the

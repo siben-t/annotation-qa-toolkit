@@ -18,14 +18,18 @@ from metrics import (
     _index_by_item,
     _resample_items,
     bootstrap_ci,
+    cohen_ci,
     cohens_kappa,
     fleiss_kappa,
     format_ci,
     interpret_alpha,
     interval_straddles,
     krippendorff_alpha,
+    pairwise_ci,
     percent_agreement,
 )
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def long_format(label_lists: dict) -> pd.DataFrame:
@@ -328,3 +332,40 @@ def test_bad_confidence_is_rejected():
     df = drifting_panel(10)
     with pytest.raises(ValueError):
         bootstrap_ci(df, fleiss_kappa, confidence=1.5, n_resamples=10)
+
+
+# --- the interval on Cohen's kappa ---------------------------------------------------------------
+
+def test_the_interval_on_a_pair_is_around_its_kappa():
+    df = pd.read_csv(os.path.join(ROOT, "data", "example_labels.csv"))
+    wide = df.pivot(index="item_id", columns="annotator", values="label")
+    pairs = pairwise_ci(df)
+    assert list(pairs["kappa"]) == sorted(pairs["kappa"]) and len(pairs) == 3
+    for pair, r in pairs.iterrows():
+        a, b = pair.split(" & ")
+        assert r["kappa"] == pytest.approx(cohens_kappa(wide[a], wide[b])) and r["low"] < r["kappa"] < r["high"]
+    assert cohen_ci(wide["ann_1"], wide["ann_2"]) == cohen_ci(wide["ann_1"], wide["ann_2"])
+
+
+def test_twenty_items_without_a_split_are_not_certainty():
+    a = pd.Series(["x", "y"] * 10)
+    ci = cohen_ci(a, a.copy())
+    assert (ci.point, ci.high, ci.resampled_low) == (1.0, 1.0, 1.0) and 0.5 < ci.low < 0.75
+
+
+def test_a_pair_with_nothing_to_measure_has_no_interval():
+    same, blank = pd.Series(["x"] * 20), pd.Series([None] * 20)
+    for a, b in ((same, same), (same, blank), (blank, blank)):
+        ci = cohen_ci(a, b)
+        assert np.isnan(ci.point) and np.isnan(ci.low) and np.isnan(ci.high)
+
+
+def test_many_kinds_of_label_give_the_same_interval_as_few():
+    """Beyond 50 kinds the sums are done another way. Sixty kinds seen once each hardly matter."""
+    rng = np.random.default_rng(0)
+    a = rng.integers(0, 3, 3000)
+    b = np.where(rng.random(3000) < 0.7, a, rng.integers(0, 3, 3000))
+    few, many = cohen_ci(pd.Series(a), pd.Series(b)), None
+    extra = np.arange(100, 160)
+    many = cohen_ci(pd.Series(np.concatenate([a, extra])), pd.Series(np.concatenate([b, extra])))
+    assert many.low == pytest.approx(few.low, abs=0.02) and many.high == pytest.approx(few.high, abs=0.02)

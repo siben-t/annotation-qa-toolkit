@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1 (2026-12-21)
+
+- **Cohen's κ has an interval:** `cohen_ci` for two raters and `pairwise_ci` for the 30 weakest
+  pairs, in the report and in the JSON. It is built like the one on α, so twenty items
+  without a split no longer look like certainty. With two raters κ is also in `readings`, next to α.
+- An option given twice is an error. Of two floors the last one counted.
+- `validation/check.py` tests the intervals on Cohen's and Fleiss' κ too. Over 16 settings the low
+  end is above the truth at most 2.8% of the time and the high end below it at most 3.0%.
+
 ## 2.0 (2026-12-21)
 
 A review of the toolkit's own gate found ways for it to open when it shouldn't. Those come
