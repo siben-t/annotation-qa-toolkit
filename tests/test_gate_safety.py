@@ -1,9 +1,12 @@
 """A gate must not open because a check couldn't run, or because there was nothing to
 measure. Each test here failed on version 1."""
 
+import csv
 import hashlib
+import io
 import json
 import os
+import random
 import sys
 
 import numpy as np
@@ -118,6 +121,28 @@ def test_nor_does_one_that_closes_further_on(tmp_path):
     lines[20], lines[60] = lines[20].replace(",A,", ',"A,'), lines[60].replace(",A,", ',A",')
     (tmp_path / "l.csv").write_text("item_id,annotator,label\n" + "\n".join(lines) + "\n")
     assert run(tmp_path / "l.csv") == 2                                     # by the letter of the rules: forty rows in one cell
+
+
+def test_stray_quotes_on_a_few_hundred_tables():
+    """Rows hidden by a stray pair of quotes are caught, and ugly text in a proper cell is not refused."""
+    rng, refused = random.Random(0), 0
+    ugly = ["pass", "Then,", "2,500", '"hi"', "a\nb", "x = f(a, b)", "", "1,2,3", "name,score", "\n", '{"a": 1, "b": [2,3]}', "- one\n- two, three"]
+    for _ in range(400):
+        rows = [["item_id", "label", "output"]] + [[f"q{i}", rng.choice(["pass", "fail"]), " ".join(rng.choices(ugly, k=rng.randint(0, 6)))]
+                                                     for i in range(rng.randint(1, 30))]
+        out = io.StringIO()
+        csv.writer(out, lineterminator=rng.choice(["\n", "\r\n"])).writerows(rows)
+        try:
+            assert cli.cells(out.getvalue(), ",") == rows
+        except ValueError:
+            refused += 1
+        lines = [f"q{i},{rng.choice(['pass', 'fail'])},{rng.choice(['ok', 'not good', 'long text here'])}" for i in range(rng.randint(12, 40))]
+        first = rng.randrange(len(lines) - 6)
+        last = first + rng.randint(1, 5)
+        lines[first], lines[last] = ',"'.join(lines[first].rsplit(",", 1)), lines[last] + '"'
+        with pytest.raises(ValueError, match="whole rows in between"):
+            cli.cells("\n".join(["item_id,label,output", *lines]) + "\n", ",")
+    assert refused <= 1
 
 
 def test_quotes_that_belong(tmp_path):

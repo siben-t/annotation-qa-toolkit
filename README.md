@@ -1,5 +1,7 @@
 # annotation-qa-toolkit
 
+[![tests](https://github.com/siben-t/annotation-qa-toolkit/actions/workflows/tests.yml/badge.svg)](https://github.com/siben-t/annotation-qa-toolkit/actions/workflows/tests.yml)
+
 Inter-annotator agreement metrics and disagreement diagnostics for
 categorical annotation data — the measurement layer of AI training-data
 quality work.
@@ -23,7 +25,7 @@ answers the three questions that decide what happens next:
 pip install -r requirements.txt
 python make_example_data.py   # writes data/example_labels.csv
 python demo.py                # console report + output/ artifacts
-python -m pytest tests/ -q    # 77 tests
+python -m pytest tests/ -q    # 78 tests
 ```
 
 Or point it straight at your own data, no code changes:
