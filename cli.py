@@ -22,6 +22,7 @@ A check that could not run never looks like one that passed.
 """
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -79,15 +80,36 @@ def read_table(path: str) -> pd.DataFrame:
                 # split on newlines alone: text a model wrote can hold other line breaks
                 rows = json.loads(text) if kind == ".json" else \
                     [json.loads(line) for line in text.split("\n") if line.strip()]
-                df = pd.DataFrame(rows)
-                return df.where(df.isna(), df.astype(str))
-            return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""],
-                               sep="\t" if kind == ".tsv" else ",", encoding=encoding)
+                return pd.DataFrame([{k: as_text(v) for k, v in r.items()} for r in rows], dtype=object)
+            sep = "\t" if kind == ".tsv" else ","
+            check_cells(path, sep, encoding)
+            return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""], sep=sep, encoding=encoding)
         except UnicodeDecodeError:
             continue
-        except (ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        except (ValueError, AttributeError, csv.Error, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
             raise bad_input(f"error: cannot read {path}: {exc}") from None
     raise bad_input(f"error: cannot read {path}: not UTF-8 or Windows-1252 text")
+
+
+def as_text(value):
+    """A cell as text: 3 stays "3" also when another row has a blank there, and 3.0 is the same label."""
+    if value is None or value != value:
+        return None
+    return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+
+
+def check_cells(path: str, sep: str, encoding: str) -> None:
+    """A comma that lost its quotes moves every cell after it one column on, and pandas would
+    read the file that way without a word."""
+    with open(path, encoding=encoding, newline="") as f:
+        table = csv.reader(f, delimiter=sep)
+        names = next(table, [])
+        twice = sorted({c for c in names if c and names.count(c) > 1})
+        if twice:
+            raise ValueError(f"two columns are called {twice[0]!r}")
+        for row in table:
+            if len(row) > len(names) and any(row[len(names):]):
+                raise ValueError(f"line {table.line_num} has {len(row)} cells under {len(names)} column names")
 
 
 def load_labels(path: str, item_col: str, annotator_col: str,
@@ -260,7 +282,8 @@ def _main(argv=None) -> int:
     p.add_argument("--categories",
                    help="comma-separated category order, required for --level ordinal")
     p.add_argument("--no-ci", action="store_true",
-                   help="skip bootstrap intervals (faster)")
+                   help="skip the intervals (faster). With --fail-under the one on alpha is kept: it is what the "
+                        "floor is read against")
     p.add_argument("--resamples", type=int, default=2000)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--fail-under", type=float, metavar="ALPHA",
@@ -275,6 +298,10 @@ def _main(argv=None) -> int:
     p.add_argument("--quiet", action="store_true", help="suppress the console report")
     args = p.parse_args(argv)
 
+    if args.fail_under is not None and not -1 <= args.fail_under <= 1:
+        raise bad_input(f"error: --fail-under {args.fail_under:g}: alpha runs from -1 to 1, so seventy percent is 0.70")
+    if args.resamples < 100:
+        raise bad_input("error: --resamples below 100 can't give a 95% interval")
     categories = [c.strip() for c in args.categories.split(",")] if args.categories else None
     if args.level == "ordinal" and not categories:
         raise bad_input(
@@ -286,8 +313,8 @@ def _main(argv=None) -> int:
     df = load_labels(args.labels, args.item_col, args.annotator_col, args.label_col,
                      args.duplicates)
     notes, repeats = df.attrs["notes"], df.attrs["repeats"]
-    m = build_metrics(df, args.level, categories,
-                      not args.no_ci, args.resamples, args.seed)
+    m = build_metrics(df, args.level, categories, not args.no_ci or args.fail_under is not None,
+                      args.resamples, args.seed)
 
     if not args.quiet:
         print("=" * 62)
@@ -361,10 +388,10 @@ def _main(argv=None) -> int:
         # the floor with an interval crossing it has not cleared anything; it has
         # only failed to rule the failure out.
         state = verdict(interval, floor)
-        need = items_to_settle(interval, m["n_items"], floor) if ci else None
+        need = items_to_settle(interval, m["n_items"], floor)
         reading.update(state=state, to_settle=need, fails=state != "verified")
         m["fail_under"] = {"threshold": floor, "passed": state == "verified", "state": state,
-                           "basis": f"interval low {number(low)}" if ci else f"point estimate {number(point)}",
+                           "basis": f"interval low {number(low)}",
                            "undecided": state == "not settled", "items_to_settle": need}
         status = EXIT_OK if state == "verified" else EXIT_BELOW_THRESHOLD
         if not args.quiet:

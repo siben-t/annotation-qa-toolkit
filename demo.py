@@ -37,7 +37,6 @@ from report import diagnose
 from report import (
     category_disagreement,
     confusion,
-    item_report,
     plot_category_consensus,
     plot_pairwise_kappa,
     review_queue,
@@ -73,10 +72,7 @@ def main() -> None:
     print("CONFIDENCE INTERVALS (2,000 bootstrap resamples, seed 0)")
     print("-" * 62)
     ci_fk = bootstrap_ci(df, fleiss_kappa, n_resamples=RESAMPLES)
-    ci_a = bootstrap_ci(
-        df, lambda d: krippendorff_alpha(d, categories=CATEGORIES),
-        n_resamples=RESAMPLES,
-    )
+    ci_a = alpha_ci(df, categories=CATEGORIES, n_resamples=RESAMPLES)
     print(f"Fleiss' kappa:       {format_ci(ci_fk)}")
     print(f"Krippendorff alpha:  {format_ci(ci_a)}")
 
@@ -87,9 +83,9 @@ def main() -> None:
             f"does not.\n"
             f"On {df['item_id'].nunique()} items the data cannot answer whether "
             "the bar was met --\nit can only say the answer is somewhere "
-            "between 'fair' and 'almost perfect'.\nReporting 0.706 alone would "
-            "invite a decision the sample cannot support.\nThe fix is more "
-            "items, not more decimal places."
+            "between 'moderate' and 'almost perfect'.\nReporting 0.706 alone would "
+            "invite a decision the sample cannot support.\nWhether more "
+            "items would settle it is at the end of this report."
         )
 
     # ---- who is diverging? ----------------------------------------

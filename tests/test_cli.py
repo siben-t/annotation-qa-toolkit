@@ -44,11 +44,11 @@ def test_json_output_has_the_headline_numbers(tmp_path):
 
 def test_intervals_are_reported_with_their_seed(tmp_path):
     out = tmp_path / "audit.json"
-    run([LABELS, "--quiet", "--resamples", "50", "--seed", "7", "--json", str(out)])
+    run([LABELS, "--quiet", "--resamples", "100", "--seed", "7", "--json", str(out)])
     ci = json.loads(out.read_text())["alpha_ci"]
     assert ci["low"] <= ci["high"]
     assert ci["seed"] == 7
-    assert ci["n_resamples"] == 50
+    assert ci["n_resamples"] == 100
 
 
 def test_columns_can_be_mapped(tmp_path):

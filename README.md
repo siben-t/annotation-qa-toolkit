@@ -23,7 +23,7 @@ answers the three questions that decide what happens next:
 pip install -r requirements.txt
 python make_example_data.py   # writes data/example_labels.csv
 python demo.py                # console report + output/ artifacts
-python -m pytest tests/ -q    # 61 tests
+python -m pytest tests/ -q    # 71 tests
 ```
 
 Or point it straight at your own data, no code changes:
@@ -54,16 +54,17 @@ report surfaces the pattern the data was built to contain:
 - the interval on α runs 0.565–0.823 on 60 items, so a point estimate of
   0.707 does **not** establish that a 0.70 bar was cleared
 
-It ends with the read a QA lead needs:
+`python cli.py data/example_labels.csv --fail-under 0.70` puts the same file to a gate, and
+ends with the read a QA lead needs:
 
 ```
-A person or a rule?  Without ann_3, alpha goes from 0.707 to 0.815. 7 of their
-9 departures say 'violation' where the others agree on 'borderline'. This sample
-can't settle whether that is ann_3 or chance.
+A person or a rule?  Without ann_3, alpha goes from 0.707 to 0.815. 7 of their 9 departures
+say 'violation' where the others agree on 'borderline'. This sample can't settle whether
+that is ann_3 or chance.
 
 [FAIL] floor 0.70: NOT SETTLED (interval low 0.565)
-      The estimate sits on the floor. Settling it would take 46,545 items or so,
-      which says fix the rule, not collect more labels.
+      The estimate sits on the floor. Settling it would take 46,545 items or so, which
+      says fix the rule, not collect more labels.
 ```
 
 ## Files
@@ -77,7 +78,7 @@ can't settle whether that is ann_3 or chance.
 | `make_example_data.py` | deterministic synthetic dataset generator |
 | `tests/test_metrics.py` | tests against hand-computable textbook values |
 | `tests/test_cli.py` | column mapping, exit codes, ragged panels, CI gating |
-| `tests/test_gate_safety.py` | the gate can't open on an empty, constant or unreadable file; α against a second implementation |
+| `tests/test_gate_safety.py` | the gate can't open on an empty, constant or shifted file, or on an estimate alone; α against a second implementation |
 | `validation/check.py` | the metrics against three other packages, and the intervals against simulated truth |
 | `action.yml` | the gate as a GitHub Action |
 
@@ -153,23 +154,27 @@ items_to_settle(ci, 60, 0.60)            # 217: worth collecting
 **The interval is tested too.** A gate opens on the low end of the interval, so what
 matters is how often that low end lands above the true value. For a 95% interval it
 should be 2.5% of the time. The usual bootstrap misses that badly when few items are in
-dispute, which is exactly where high-agreement and rare-category data sits. So the low
-end here is the lower of two bounds: the bootstrap's, and the one implied by an exact
-binomial limit on the share of items in dispute. Two raters, 1,000 simulated datasets a
-row, `validation/check.py`:
+dispute, which is exactly where high-agreement and rare-category data sits: it can only
+repeat what the sample holds. So the low end here is the lower of two bounds: the
+bootstrap's, and the one implied by exact binomial limits on how common each kind of
+dispute can be, including the kind that never came up. 1,000 simulated datasets a row,
+`validation/check.py`:
 
-| Items | True α | Categories | Plain bootstrap: false passes | This toolkit |
-|---:|---:|---|---:|---:|
-| 60 | 0.70 | even thirds | 2.8% | 0.8% |
-| 200 | 0.70 | even thirds | 3.5% | 2.3% |
-| 60 | 0.90 | even thirds | 8.9% | 1.5% |
-| 200 | 0.90 | even thirds | 4.3% | 2.0% |
-| 60 | 0.90 | 90 / 8 / 2 | **33.1%** | 0.0% |
-| 100 | 0.90 | 90 / 8 / 2 | **17.6%** | 0.0% |
-| 200 | 0.90 | 90 / 8 / 2 | 6.9% | 0.5% |
+| Level | Raters | Labels | Items | True α | Plain bootstrap: false passes | This toolkit |
+|---|---:|---|---:|---:|---:|---:|
+| nominal | 2 | even thirds | 60 | 0.70 | 2.8% | 0.8% |
+| nominal | 2 | even thirds | 60 | 0.90 | 8.9% | 1.5% |
+| nominal | 2 | even thirds | 200 | 0.90 | 4.3% | 2.0% |
+| nominal | 2 | 90 / 8 / 2 | 60 | 0.90 | **33.1%** | 0.0% |
+| nominal | 2 | 90 / 8 / 2 | 200 | 0.90 | 6.9% | 0.5% |
+| ordinal | 2 | a step off 10%, far off 1% | 60 | 0.91 | **22.3%** | 0.0% |
+| ordinal | 2 | a step off 10%, far off 1% | 200 | 0.91 | 9.1% | 0.0% |
+| interval | 2 | a step off 10%, far off 1% | 60 | 0.91 | **27.6%** | 0.0% |
+| interval | 3 | a step off 10%, far off 1% | 200 | 0.91 | 6.9% | 0.5% |
 
-The price is an interval that is cautious on small, lopsided samples. For a gate that is
-the right side to be wrong on.
+The price is an interval that is cautious on small, lopsided samples and on scales, where
+one rater at the wrong end costs more than ten who are a step off. For a gate that is the
+right side to be wrong on.
 
 - **Items are the resampling unit, not annotations.** Three annotators looking
   at the same item produce correlated labels. Resampling annotations
@@ -203,7 +208,8 @@ python cli.py labels.csv --level ordinal --categories low,medium,high --fail-und
 | `2` | the check could not run: missing file or columns, unusable data, or a crash |
 
 A build that cannot find its file should not look like a build that found low
-agreement, and neither should ever look like a pass. As a GitHub Action:
+agreement, and neither should ever look like a pass. The floor is read against the interval
+even with `--no-ci`, which only leaves out the slower diagnostics. As a GitHub Action:
 
 ```yaml
 - uses: siben-t/annotation-qa-toolkit@v2

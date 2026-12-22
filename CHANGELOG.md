@@ -10,8 +10,11 @@ first, because a version 1 gate may have passed data it should have stopped.
   with no variation is undefined: the functions now return NaN and the gate stays shut.
 - The interval's low end was too high when few items were in dispute. With 60 items, two
   raters and one dominant category, it sat above the true value in 33% of simulated datasets,
-  where a 95% interval promises 2.5%. It is now at or under 2.5% in every case tested.
+  where a 95% interval promises 2.5%. On a scale, where a rare far-off error costs most, 28%.
+  It is now at or under 2.5% in every row of `validation/check.py`, and at most 3.2% in a
+  wider search (five raters, up to 1,000 items).
 - A perfect score on a handful of items had a zero-width interval. It doesn't any more.
+- With `--no-ci` the floor was read against the estimate alone.
 - An uncaught error ended with exit code 1, the same as a failed gate. Every crash is now 2.
 
 **Fixed: the data**
@@ -22,13 +25,15 @@ first, because a version 1 gate may have passed data it should have stopped.
 - Ties were given whichever label sorts first as their "majority".
 - The JSON report could contain NaN, which strict parsers reject.
 - A line separator inside a label (U+2028, which models write) split a JSONL row in two.
+- A CSV with a cell too many in each row was read one column off, without a word: a file with a
+  kappa of 0.33 scored 1.000. That is an error now, and so are two columns of one name.
 
 **New**
 - `items_to_settle`: how many items would settle the question, or that no number will.
 - `diagnose` and `rater_effect`: one rater out of step, or a rule everyone reads differently.
 - `category_alpha`, `disagreement_sources`, `repeatability`.
 - `verdict` with four states: verified, blocked, not settled, undefined.
-- A GitHub Action, and `validation/check.py`.
+- A GitHub Action, and `validation/check.py`, which also covers scales and three raters.
 - The report carries the SHA-256 of the file it was computed from, and a `readings` list that
   llm-eval-harness turns into a one-page scorecard.
 - 2,000 resamples of 1,000 items take 0.1 seconds. They took two minutes.

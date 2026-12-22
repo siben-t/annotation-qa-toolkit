@@ -55,8 +55,8 @@ def main(path: str = "data/example_labels.csv", n_items: int = 60) -> None:
         for ann in ("ann_1", "ann_2", "ann_3"):
             rows.append((f"item_{i:03d}", ann, annotate(truth, ann)))
 
-    with open(path, "w", newline="") as f:
-        writer = csv.writer(f)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
         writer.writerow(["item_id", "annotator", "label"])
         writer.writerows(rows)
     print(f"wrote {len(rows)} rows to {path}")

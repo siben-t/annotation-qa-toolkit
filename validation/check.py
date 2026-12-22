@@ -47,27 +47,58 @@ def against_references(panels: int = 300) -> None:
           f"statsmodels {worst['fleiss']:.1e}, scikit-learn {worst['cohen']:.1e}\n")
 
 
+def shared_label(mix: tuple, alpha: float):
+    """Two raters who both see the item's category this often, and otherwise each draw one from the mix."""
+    def draw(rng, n: int) -> np.ndarray:
+        base = rng.choice(len(mix), n, p=mix)[:, None]
+        return np.where(rng.random(n)[:, None] < alpha, base, rng.choice(len(mix), (n, 2), p=mix))
+    return draw
+
+
+def slips(raters: int, near: float = 0.10, far: float = 0.01, size: int = 5):
+    """Raters on a scale who are one step off now and then, and rarely at the wrong end of it."""
+    def draw(rng, n: int) -> np.ndarray:
+        truth, u = rng.integers(0, size, n)[:, None], rng.random((n, raters))
+        step = np.clip(truth + rng.choice([-1, 1], (n, raters)), 0, size - 1)
+        end = np.where(truth < (size - 1) / 2, size - 1, 0)
+        return np.where(u < far, end, np.where(u < far + near, step, truth))
+    return draw
+
+
+THIRDS, RARE = (1 / 3, 1 / 3, 1 / 3), (0.9, 0.08, 0.02)
+SETTINGS = [  # level, raters, what the labels look like, how they are drawn, items
+    ("nominal", 2, "even thirds", shared_label(THIRDS, 0.7), (60, 200)),
+    ("nominal", 2, "even thirds", shared_label(THIRDS, 0.9), (60, 200)),
+    ("nominal", 2, "90 / 8 / 2", shared_label(RARE, 0.9), (60, 100, 200)),
+    ("ordinal", 2, "a step off 10%, far off 1%", slips(2), (60, 100, 200)),
+    ("interval", 2, "a step off 10%, far off 1%", slips(2), (60, 100, 200)),
+    ("interval", 3, "a step off 10%, far off 1%", slips(3), (60, 100, 200)),
+]
+
+
 def false_passes(datasets: int = 1000, resamples: int = 400) -> None:
-    print("| Items | True alpha | Categories | Plain bootstrap | This toolkit |")
-    print("|---:|---:|---|---:|---:|")
-    for name, mix in (("even thirds", (1 / 3, 1 / 3, 1 / 3)), ("90 / 8 / 2", (0.9, 0.08, 0.02))):
-        for truth in (0.7, 0.9):
-            for items in (30, 60, 100, 200):
-                rng, plain, ours, used = np.random.default_rng(items), 0, 0, 0
-                for i in range(datasets):
-                    base = rng.choice(3, items, p=mix)
-                    labels = np.where(rng.random(items)[:, None] < truth, base[:, None],
-                                      rng.choice(3, (items, 2), p=mix))
-                    counts = np.stack([(labels == c).sum(axis=1) for c in range(3)], axis=1).astype(float)
-                    ci = _interval(counts, [0, 1, 2], "nominal", resamples, 0.95, i)
-                    if ci.point != ci.point:
-                        continue                    # one category only: no interval is claimed
-                    draws = np.concatenate([_alpha(*_disagreement(counts, w, [0, 1, 2], "nominal"))
-                                            for w in _draws(items, resamples, i)])
-                    used += 1
-                    plain += np.nanquantile(draws, 0.025) > truth
-                    ours += ci.low > truth
-                print(f"| {items} | {truth:.2f} | {name} | {plain / used:.1%} | {ours / used:.1%} |", flush=True)
+    print("| Level | Raters | Labels | Items | True alpha | Plain bootstrap | This toolkit |")
+    print("|---|---:|---|---:|---:|---:|---:|")
+    for level, raters, words, draw, sizes in SETTINGS:
+        def table(labels):
+            return np.stack([(labels == c).sum(axis=1) for c in names], axis=1).astype(float)
+        names = list(range(5 if level != "nominal" else 3))
+        big = table(draw(np.random.default_rng(0), 400_000))
+        truth = _alpha(*_disagreement(big, np.ones((1, len(big))), names, level))[0]
+        for items in sizes:
+            rng, plain, ours, used = np.random.default_rng(items), 0, 0, 0
+            for i in range(datasets):
+                counts = table(draw(rng, items))
+                ci = _interval(counts, names, level, resamples, 0.95, i)
+                if ci.point != ci.point:
+                    continue                        # one category only: no interval is claimed
+                draws = np.concatenate([_alpha(*_disagreement(counts, w, names, level))
+                                        for w in _draws(items, resamples, i)])
+                used += 1
+                plain += np.nanquantile(draws, 0.025) > truth
+                ours += ci.low > truth
+            print(f"| {level} | {raters} | {words} | {items} | {truth:.2f} | {plain / used:.1%} | {ours / used:.1%} |",
+                  flush=True)
 
 
 if __name__ == "__main__":

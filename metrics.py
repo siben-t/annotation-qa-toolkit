@@ -340,8 +340,11 @@ def interpret_alpha(alpha: float) -> str:
 # 60 items, two raters, a true alpha of 0.90 and one dominant category, the low
 # end of a "95%" percentile interval was above the truth in 34% of simulated
 # datasets, not 2.5%. So for alpha and Fleiss' kappa the low end is the lower of
-# two bounds: the bootstrap's, and the one implied by an exact binomial limit on
-# the share of items in dispute. validation/coverage.py measures both.
+# two bounds: the bootstrap's, and the one implied by exact binomial limits on how
+# common the costly disputes can be, the kind that never came up included. On an ordinal
+# or interval scale that second one matters most: one rater in a hundred who picks the far
+# end costs more than ten who slip by a step, and most small samples hold none of those.
+# validation/check.py measures both.
 
 BootstrapCI = namedtuple(
     "BootstrapCI", "point low high confidence n_resamples n_failed"
@@ -480,21 +483,41 @@ def _binomial_upper(x: int, n: int, tail: float) -> float:
     return high
 
 
-def _low_from_disputed_items(counts, categories, level, tail, finite=True) -> float:
-    """The low end implied by the exact upper limit on the share of items in dispute."""
-    n_items, one = len(counts), np.ones((1, len(counts)))
-    per_item = np.array([_disagreement(counts, one, categories, level)[0][0]])
-    observed, expected, n = (float(v[0]) for v in _disagreement(counts, one, categories, level))
-    disputed = int(((counts > 0).sum(axis=1) > 1).sum())
+def _item_costs(counts, categories, level) -> np.ndarray:
+    """What each item adds to the observed disagreement."""
+    n_c, m = counts.sum(axis=0), counts.sum(axis=1)
+    x = _scores(categories, n_c, level)
+    if x is None:
+        return (m ** 2 - (counts ** 2).sum(axis=1)) / (m - 1)
+    return 2 * (m * (counts @ x ** 2) - (counts @ x) ** 2) / (m - 1)
+
+
+def _low_from_rare_items(counts, categories, level, tail, finite=True) -> float:
+    """The low end implied by exact limits on how common the costly items are.
+
+    A bootstrap can only repeat what the sample holds. One bad item in a hundred may be five
+    in a hundred, and a kind of dispute that was never seen may still be there. So for every
+    level of cost, take the exact upper limit on the share of items at least that costly,
+    and for the kind not seen, the limit on a count of zero, priced as one rater at the far end
+    of the scale. The worst of these is the low end.
+    """
+    cost, n_items = np.maximum(_item_costs(counts, categories, level), 0.0), len(counts)
+    observed, expected, n = (float(v[0]) for v in _disagreement(counts, np.ones((1, n_items)), categories, level))
     if expected <= 1e-12:
         return float("nan")
-    if disputed:
-        cost = float(per_item[0]) / disputed            # what a disputed item costs here
-    else:                                               # none yet: price one dissenting rater
-        n_c = counts.sum(axis=0)
-        cost = 2 * expected / (n ** 2 - (n_c ** 2).sum())
-    worst = _binomial_upper(disputed, n_items, tail) * n_items * cost
-    return 1.0 - (n - 1 if finite else n) * worst / expected
+    x = _scores(categories, counts.sum(axis=0), level)
+    widest = 1.0 if x is None else float(np.ptp(x)) ** 2
+    share = _binomial_upper(0, n_items, tail)
+    worst = share * 2 * widest + (1 - share) * cost.mean()
+    levels = np.unique(np.round(cost[cost > 1e-12], 9))
+    if len(levels) > 40:
+        levels = np.unique(np.quantile(levels, np.linspace(0, 1, 40)))
+    for at in levels:
+        high = cost >= at - 1e-9
+        share = _binomial_upper(int(high.sum()), n_items, tail)
+        rest = cost[~high].mean() if (~high).any() else 0.0
+        worst = max(worst, share * cost[high].mean() + (1 - share) * rest)
+    return 1.0 - (n - 1 if finite else n) * worst * n_items / expected
 
 
 def _interval(counts, categories, level, n_resamples, confidence, seed, finite=True) -> BootstrapCI:
@@ -512,7 +535,7 @@ def _interval(counts, categories, level, n_resamples, confidence, seed, finite=T
     kept = values[~np.isnan(values)]
     tail = (1.0 - confidence) / 2.0
     low, high = np.quantile(kept, [tail, 1.0 - tail]) if len(kept) else (nan, 1.0)
-    exact = _low_from_disputed_items(counts, categories, level, tail, finite)
+    exact = _low_from_rare_items(counts, categories, level, tail, finite)
     return BootstrapCI(point, float(np.nanmin([low, exact])), float(high), confidence,
                        n_resamples, int(len(values) - len(kept)))
 

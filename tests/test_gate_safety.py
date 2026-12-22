@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import cli
-from metrics import (_binomial_upper, alpha_ci, bootstrap_ci, category_alpha, cohens_kappa,
+from metrics import (_alpha, _binomial_upper, _disagreement, _interval, alpha_ci, bootstrap_ci, category_alpha, cohens_kappa,
                      fleiss_kappa, items_to_settle, krippendorff_alpha, percent_agreement,
                      rater_effect, repeatability, verdict)
 from report import diagnose, disagreement_sources, item_report
@@ -75,6 +75,8 @@ def test_a_perfect_score_on_six_items_does_not_clear_a_high_floor(tmp_path):
     ["--level", "ordinal", "--categories", "lo,mid"],       # "hi" is missing from the order
     ["--json", "no/such/folder/o.json"],
     ["--item-col", "unit"],
+    ["--fail-under", "-70"],                                # any alpha clears that
+    ["--resamples", "1"],                                   # an interval with no width
 ])
 def test_bad_input_and_crashes_exit_two(tmp_path, args):
     rows = [(i, a, "hi" if (i + ord(a)) % 3 else "lo") for i in range(12) for a in "AB"]
@@ -87,7 +89,28 @@ def test_unreadable_files_exit_two(tmp_path, content):
     assert run(tmp_path / "l.csv", "--fail-under", 0.1) == 2
 
 
+def test_skipping_the_intervals_does_not_move_the_gate(tmp_path):
+    """Found in review: with --no-ci the floor was read against the estimate alone."""
+    path, out = os.path.join(os.path.dirname(__file__), "..", "data", "example_labels.csv"), tmp_path / "o.json"
+    assert run(path, "--fail-under", 0.70) == run(path, "--fail-under", 0.70, "--no-ci", "--json", out) == 1
+    assert strict(out)["fail_under"]["state"] == "not settled" and "category_alpha" not in strict(out)
+
+
 # --- nothing is dropped or merged in silence ------------------------------------------------
+
+@pytest.mark.parametrize("text", ["item_id,annotator,label\n1,A,x\n1,B,y,z\n", "item_id,annotator,label\n1,A,x,\"q\"\n1,B,x,q\n",
+                                  "item_id,annotator,label,label\n1,A,x,y\n1,B,x,x\n"])
+def test_a_table_whose_cells_moved_is_an_error(tmp_path, text):
+    (tmp_path / "l.csv").write_text(text)
+    assert run(tmp_path / "l.csv") == 2
+
+
+def test_numbers_in_json_keep_their_name(tmp_path):
+    rows = [dict(item_id=i, annotator=a, label=None if (i, a) == (3, "A") else 1 + i % 2) for i in range(9) for a in "AB"]
+    (tmp_path / "l.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert sorted(cli.load_labels(str(tmp_path / "l.jsonl"), *COLUMNS)["label"].unique()) == ["1", "2"]
+
+
 
 def test_a_category_called_none_is_a_category(tmp_path):
     rows = [(i, a, ["None", "N/A", "null", "harm"][i % 4]) for i in range(40) for a in "AB"]
@@ -225,6 +248,25 @@ def test_the_low_end_holds_where_the_plain_bootstrap_does_not():
 
 
 # --- what to do about it --------------------------------------------------------------------
+
+@pytest.mark.parametrize("level, raters", [("ordinal", 2), ("interval", 2), ("interval", 3)])
+def test_the_low_end_allows_for_a_far_off_error_that_was_not_seen(level, raters):
+    """Raters who slip by one step one time in ten, and by the whole scale one time in a hundred.
+    Found in review: the low end was above the truth in up to 13% of such datasets."""
+    rng = np.random.default_rng(3)
+
+    def labels(n):
+        truth, u = rng.integers(0, 5, n)[:, None], rng.random((n, raters))
+        step = np.clip(truth + rng.choice([-1, 1], (n, raters)), 0, 4)
+        return np.where(u < 0.01, np.where(truth < 2.5, 4, 0), np.where(u < 0.11, step, truth))
+
+    def table(x):
+        return np.stack([(x == c).sum(axis=1) for c in range(5)], axis=1).astype(float)
+    big = table(labels(200_000))
+    truth = _alpha(*_disagreement(big, np.ones((1, len(big))), list(range(5)), level))[0]
+    missed = sum(_interval(table(labels(60)), list(range(5)), level, 200, 0.95, i).low > truth for i in range(300))
+    assert missed / 300 <= 0.04
+
 
 def test_items_to_settle_says_when_more_labels_are_the_wrong_answer():
     df = pd.read_csv(os.path.join(os.path.dirname(__file__), "..", "data", "example_labels.csv"))
