@@ -7,6 +7,7 @@ non-zero exit code so the check can gate a build.
 
     python cli.py labels.csv
     python cli.py labels.csv --level ordinal --categories compliant,borderline,violation
+    python cli.py labels.csv --level interval --scale 1 5
     python cli.py labels.csv --item-col unit --annotator-col rater --label-col verdict
     python cli.py labels.csv --json audit.json --queue review.csv --figures out/
     python cli.py labels.csv --fail-under 0.70        # exit 1 unless the interval clears it
@@ -26,6 +27,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import sys
 
 import pandas as pd
@@ -68,11 +70,14 @@ def bad_input(message: str):
 
 
 def read_table(path: str) -> pd.DataFrame:
-    """The file as text, in UTF-8 or the Windows encoding Excel still writes."""
+    """The file as text, in UTF-8 or what Windows still writes: UTF-16 from PowerShell, cp1252
+    from Excel."""
     if not os.path.exists(path):
         raise bad_input(f"error: no such file: {path}")
     kind = os.path.splitext(path)[1].lower()
-    for encoding in ("utf-8-sig", "cp1252"):
+    with open(path, "rb") as f:
+        marked = f.read(2) in (b"\xff\xfe", b"\xfe\xff")
+    for encoding in ("utf-16",) if marked else ("utf-8-sig", "cp1252"):
         try:
             if kind in (".jsonl", ".json"):
                 with open(path, encoding=encoding) as f:
@@ -81,35 +86,40 @@ def read_table(path: str) -> pd.DataFrame:
                 rows = json.loads(text) if kind == ".json" else \
                     [json.loads(line) for line in text.split("\n") if line.strip()]
                 return pd.DataFrame([{k: as_text(v) for k, v in r.items()} for r in rows], dtype=object)
-            sep = "\t" if kind == ".tsv" else ","
-            check_cells(path, sep, encoding)
-            return pd.read_csv(path, dtype=str, keep_default_na=False, na_values=[""], sep=sep, encoding=encoding)
+            return read_cells(path, "\t" if kind == ".tsv" else ",", encoding)
         except UnicodeDecodeError:
             continue
-        except (ValueError, AttributeError, csv.Error, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        except (ValueError, AttributeError, csv.Error) as exc:
             raise bad_input(f"error: cannot read {path}: {exc}") from None
-    raise bad_input(f"error: cannot read {path}: not UTF-8 or Windows-1252 text")
+    raise bad_input(f"error: cannot read {path}: not UTF-8, UTF-16 or Windows-1252 text")
 
 
 def as_text(value):
-    """A cell as text: 3 stays "3" also when another row has a blank there, and 3.0 is the same label."""
+    """A cell as text, or None if blank. 3, "3" and the 3.0 that pandas makes of it when another
+    row has a blank there are one label."""
     if value is None or value != value:
         return None
-    return str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return re.sub(r"^(-?\d+)\.0+$", r"\1", str(value).strip()) or None
 
 
-def check_cells(path: str, sep: str, encoding: str) -> None:
-    """A comma that lost its quotes moves every cell after it one column on, and pandas would
-    read the file that way without a word."""
+def read_cells(path: str, sep: str, encoding: str) -> pd.DataFrame:
+    """Every cell as text. Strict, because the usual readers guess: a comma that lost its quotes
+    moves the rest of the row one column on, pandas takes a cell too many for an index, and a
+    quote that never closes swallows every row after it."""
     with open(path, encoding=encoding, newline="") as f:
-        table = csv.reader(f, delimiter=sep)
-        names = next(table, [])
+        table = csv.reader(f, delimiter=sep, strict=True)
+        names, rows = next(table, []), []
         twice = sorted({c for c in names if c and names.count(c) > 1})
         if twice:
             raise ValueError(f"two columns are called {twice[0]!r}")
         for row in table:
-            if len(row) > len(names) and any(row[len(names):]):
+            if any(row[len(names):]):
                 raise ValueError(f"line {table.line_num} has {len(row)} cells under {len(names)} column names")
+            if any(row):
+                rows.append(row[:len(names)] + [""] * (len(names) - len(row)))
+    return pd.DataFrame(rows, columns=names, dtype=object)
 
 
 def load_labels(path: str, item_col: str, annotator_col: str,
@@ -132,7 +142,7 @@ def load_labels(path: str, item_col: str, annotator_col: str,
 
     df = df[list(wanted)].rename(columns=wanted)
     for c in df.columns:
-        df[c] = df[c].str.strip().replace("", None)
+        df[c] = pd.Series([as_text(v) for v in df[c]], index=df.index, dtype=object)
     rows = len(df)
     df = df.dropna(subset=["item_id", "annotator", "label"]).reset_index(drop=True)
     if df.empty:
@@ -215,7 +225,7 @@ def explain(state: str, need, n_items: int, floor: float) -> list:
             f"About {need:,} items would, if agreement stays where it is."]
 
 
-def build_metrics(df, level, categories, want_ci, resamples, seed):
+def build_metrics(df, level, categories, scale, want_ci, resamples, seed):
     """Compute every headline number once, as plain Python types."""
     out = {}
 
@@ -236,12 +246,12 @@ def build_metrics(df, level, categories, want_ci, resamples, seed):
         out["fleiss_note"] = str(exc)
 
     if want_ci:
-        ci_a = alpha_ci(df, level, categories, n_resamples=resamples, seed=seed)
+        ci_a = alpha_ci(df, level, categories, n_resamples=resamples, seed=seed, scale=scale)
         out["alpha_ci"] = {
             "low": ci_a.low, "high": ci_a.high,
             "confidence": ci_a.confidence,
             "n_resamples": ci_a.n_resamples, "n_failed": ci_a.n_failed,
-            "seed": seed,
+            "seed": seed, "resampled_low": ci_a.resampled_low,
         }
         if out["fleiss_kappa"] is not None:
             ci_k = bootstrap_ci(df, fleiss_kappa, n_resamples=resamples, seed=seed)
@@ -281,6 +291,8 @@ def _main(argv=None) -> int:
                    help="measurement level for Krippendorff's alpha")
     p.add_argument("--categories",
                    help="comma-separated category order, required for --level ordinal")
+    p.add_argument("--scale", nargs=2, type=float, metavar=("LOW", "HIGH"),
+                   help="where an interval scale ends, for example 1 5; --fail-under needs it at that level")
     p.add_argument("--no-ci", action="store_true",
                    help="skip the intervals (faster). With --fail-under the one on alpha is kept: it is what the "
                         "floor is read against")
@@ -302,7 +314,7 @@ def _main(argv=None) -> int:
         raise bad_input(f"error: --fail-under {args.fail_under:g}: alpha runs from -1 to 1, so seventy percent is 0.70")
     if args.resamples < 100:
         raise bad_input("error: --resamples below 100 can't give a 95% interval")
-    categories = [c.strip() for c in args.categories.split(",")] if args.categories else None
+    categories = [as_text(c) for c in args.categories.split(",")] if args.categories else None
     if args.level == "ordinal" and not categories:
         raise bad_input(
             "error: --level ordinal needs --categories in rank order, e.g.\n"
@@ -310,10 +322,19 @@ def _main(argv=None) -> int:
             "       an alphabetical guess would silently change the answer"
         )
 
+    if args.level == "interval" and args.fail_under is not None and not args.scale and not categories:
+        raise bad_input(
+            "error: --fail-under at --level interval needs --scale LOW HIGH, for example\n"
+            "       --scale 1 5\n"
+            "       a rater at the wrong end of the scale costs the most, and a sample that holds none\n"
+            "       doesn't show how far away that end is"
+        )
+
     df = load_labels(args.labels, args.item_col, args.annotator_col, args.label_col,
                      args.duplicates)
     notes, repeats = df.attrs["notes"], df.attrs["repeats"]
-    m = build_metrics(df, args.level, categories, not args.no_ci or args.fail_under is not None,
+    scale = tuple(args.scale) if args.scale else None
+    m = build_metrics(df, args.level, categories, scale, not args.no_ci or args.fail_under is not None,
                       args.resamples, args.seed)
 
     if not args.quiet:
@@ -335,6 +356,8 @@ def _main(argv=None) -> int:
             print(f"\n95% interval on alpha:     "
                   f"[{number(ci['low'])}, {number(ci['high'])}]  "
                   f"({ci['n_resamples']} resamples, seed {ci['seed']})")
+            if args.level == "interval" and not scale and not categories:
+                print("note: the scale is taken to end at the lowest and highest label here; --scale says where it does")
         for text in describe(notes):
             print(f"note: {text}")
 
@@ -375,7 +398,7 @@ def _main(argv=None) -> int:
 
     point, ci = m["krippendorff_alpha"], m.get("alpha_ci")
     low, high = (ci["low"], ci["high"]) if ci else (point, point)
-    interval = BootstrapCI(point, low, high, 0.95, args.resamples, 0)
+    interval = BootstrapCI(point, low, high, 0.95, args.resamples, 0, ci["resampled_low"] if ci else None)
     reading = {"check": "Krippendorff's alpha", "subject": f"{m['n_annotators']} raters, {m['n_items']} items",
                "value": point, "low": low if ci else None, "high": high if ci else None,
                "limit": args.fail_under, "kind": "floor", "n": m["n_items"], "unit": "items", "signed": False,
@@ -388,7 +411,7 @@ def _main(argv=None) -> int:
         # the floor with an interval crossing it has not cleared anything; it has
         # only failed to rule the failure out.
         state = verdict(interval, floor)
-        need = items_to_settle(interval, m["n_items"], floor)
+        need = items_to_settle(df, floor, args.level, categories, scale, interval)
         reading.update(state=state, to_settle=need, fails=state != "verified")
         m["fail_under"] = {"threshold": floor, "passed": state == "verified", "state": state,
                            "basis": f"interval low {number(low)}",

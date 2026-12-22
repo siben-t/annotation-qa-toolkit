@@ -2,11 +2,11 @@
 
   1. The metrics against independent implementations, on random ragged panels.
   2. The intervals against the truth: simulate datasets whose true alpha is known and
-     count how often a "95%" interval's low end lands above it. It should be 2.5%.
-     A gate opens on that low end, so this is the rate of false passes.
+     count how often a "95%" interval's low end lands above it, and its high end below it.
+     Each should be 2.5%. A gate opens on the low end, so the first is the rate of false passes.
 
     pip install krippendorff statsmodels scikit-learn
-    python validation/check.py            about four minutes
+    python validation/check.py            under two minutes; exit 1 if anything is off
 """
 
 import os
@@ -17,6 +17,9 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from metrics import _alpha, _disagreement, _draws, _interval, cohens_kappa, fleiss_kappa, krippendorff_alpha
+
+
+faults = []
 
 
 def against_references(panels: int = 300) -> None:
@@ -45,6 +48,7 @@ def against_references(panels: int = 300) -> None:
                                                  - cohen_kappa_score(grid[:, 0], grid[:, 1])))
     print(f"{panels} random panels. Largest difference from krippendorff (three levels) {worst['alpha']:.1e}, "
           f"statsmodels {worst['fleiss']:.1e}, scikit-learn {worst['cohen']:.1e}\n")
+    faults.extend(f"{k} differs by {v:.1e}" for k, v in worst.items() if v > 1e-9)
 
 
 def shared_label(mix: tuple, alpha: float):
@@ -77,8 +81,8 @@ SETTINGS = [  # level, raters, what the labels look like, how they are drawn, it
 
 
 def false_passes(datasets: int = 1000, resamples: int = 400) -> None:
-    print("| Level | Raters | Labels | Items | True alpha | Plain bootstrap | This toolkit |")
-    print("|---|---:|---|---:|---:|---:|---:|")
+    print("| Level | Raters | Labels | Items | True alpha | Plain bootstrap: low end too high | This toolkit | Its high end too low |")
+    print("|---|---:|---|---:|---:|---:|---:|---:|")
     for level, raters, words, draw, sizes in SETTINGS:
         def table(labels):
             return np.stack([(labels == c).sum(axis=1) for c in names], axis=1).astype(float)
@@ -86,7 +90,7 @@ def false_passes(datasets: int = 1000, resamples: int = 400) -> None:
         big = table(draw(np.random.default_rng(0), 400_000))
         truth = _alpha(*_disagreement(big, np.ones((1, len(big))), names, level))[0]
         for items in sizes:
-            rng, plain, ours, used = np.random.default_rng(items), 0, 0, 0
+            rng, plain, ours, over, used = np.random.default_rng(items), 0, 0, 0, 0
             for i in range(datasets):
                 counts = table(draw(rng, items))
                 ci = _interval(counts, names, level, resamples, 0.95, i)
@@ -97,10 +101,14 @@ def false_passes(datasets: int = 1000, resamples: int = 400) -> None:
                 used += 1
                 plain += np.nanquantile(draws, 0.025) > truth
                 ours += ci.low > truth
-            print(f"| {level} | {raters} | {words} | {items} | {truth:.2f} | {plain / used:.1%} | {ours / used:.1%} |",
-                  flush=True)
+                over += ci.high < truth
+            print(f"| {level} | {raters} | {words} | {items} | {truth:.2f} | {plain / used:.1%} | {ours / used:.1%} "
+                  f"| {over / used:.1%} |", flush=True)
+            if max(ours, over) > 0.045 * used:
+                faults.append(f"{level}, {raters} raters, {words}, {items} items")
 
 
 if __name__ == "__main__":
     against_references()
     false_passes()
+    sys.exit("\n" + "\n".join(faults) if faults else 0)

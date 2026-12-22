@@ -275,7 +275,7 @@ def test_ci_is_reproducible_from_the_seed():
     assert first == second
 
     different = bootstrap_ci(df, fleiss_kappa, n_resamples=150, seed=43)
-    assert different.low != first.low or different.high != first.high
+    assert different.resampled_low != first.resampled_low
 
 
 def test_more_items_narrow_the_interval():

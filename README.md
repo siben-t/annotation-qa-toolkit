@@ -23,7 +23,7 @@ answers the three questions that decide what happens next:
 pip install -r requirements.txt
 python make_example_data.py   # writes data/example_labels.csv
 python demo.py                # console report + output/ artifacts
-python -m pytest tests/ -q    # 71 tests
+python -m pytest tests/ -q    # 75 tests
 ```
 
 Or point it straight at your own data, no code changes:
@@ -32,9 +32,10 @@ Or point it straight at your own data, no code changes:
 python cli.py your_labels.csv --item-col unit --annotator-col rater --label-col verdict
 ```
 
-It reads `.csv`, `.tsv`, `.jsonl` and `.json`, in UTF-8 or the encoding Excel writes. Labels
-are read as text, so a category called "None" or "N/A" is a category and not a blank.
-Whatever is left out or set aside is counted and printed.
+It reads `.csv`, `.tsv`, `.jsonl` and `.json`, in UTF-8 or as Excel and PowerShell write
+them. Labels are read as text, so a category called "None" or "N/A" is a category and not a
+blank. Whatever is left out or set aside is counted and printed. A row whose cells have moved, or
+a quote that never closes, is an error.
 
 ## What the demo shows
 
@@ -51,7 +52,7 @@ report surfaces the pattern the data was built to contain:
 - consensus-by-category shows the disagreement clustering on `borderline`
 - the ann_1 × ann_3 confusion table shows a directional
   `borderline → violation` trade, not random noise
-- the interval on α runs 0.565–0.823 on 60 items, so a point estimate of
+- the interval on α runs 0.565–0.824 on 60 items, so a point estimate of
   0.707 does **not** establish that a 0.70 bar was cleared
 
 `python cli.py data/example_labels.csv --fail-under 0.70` puts the same file to a gate, and
@@ -63,7 +64,7 @@ say 'violation' where the others agree on 'borderline'. This sample can't settle
 that is ann_3 or chance.
 
 [FAIL] floor 0.70: NOT SETTLED (interval low 0.565)
-      The estimate sits on the floor. Settling it would take 46,545 items or so, which
+      The estimate sits on the floor. Settling it would take 43,759 items or so, which
       says fix the rule, not collect more labels.
 ```
 
@@ -112,11 +113,12 @@ failure is loud. α is the metric to reach for when the panel is ragged,
 which in production it usually is:
 
 ```python
-from metrics import krippendorff_alpha
+from metrics import alpha_ci, krippendorff_alpha
 
 krippendorff_alpha(df)                                   # nominal
 krippendorff_alpha(df, level="ordinal",
                    categories=["compliant", "borderline", "violation"])
+alpha_ci(df, level="interval", scale=(1, 5))             # the interval needs the scale's ends
 ```
 
 Interpretation follows Krippendorff's convention: α ≥ 0.800 is reliable
@@ -145,10 +147,10 @@ support.
 from metrics import alpha_ci, format_ci, items_to_settle, verdict
 
 ci = alpha_ci(df)                        # 2,000 resamples, seed 0
-format_ci(ci)                            # 0.707 [0.565, 0.823]
+format_ci(ci)                            # 0.707 [0.565, 0.824]
 verdict(ci, 0.70)                        # 'not settled'
-items_to_settle(ci, 60, 0.70)            # 46545: agreement sits on the floor
-items_to_settle(ci, 60, 0.60)            # 217: worth collecting
+items_to_settle(df, 0.70)                # 43759: agreement sits on the floor
+items_to_settle(df, 0.60)                # 204: worth collecting
 ```
 
 **The interval is tested too.** A gate opens on the low end of the interval, so what
@@ -157,8 +159,8 @@ should be 2.5% of the time. The usual bootstrap misses that badly when few items
 dispute, which is exactly where high-agreement and rare-category data sits: it can only
 repeat what the sample holds. So the low end here is the lower of two bounds: the
 bootstrap's, and the one implied by exact binomial limits on how common each kind of
-dispute can be, including the kind that never came up. 1,000 simulated datasets a row,
-`validation/check.py`:
+dispute can be, including the kind that never came up. The high end is built the same way.
+1,000 simulated datasets a row, `validation/check.py`:
 
 | Level | Raters | Labels | Items | True α | Plain bootstrap: false passes | This toolkit |
 |---|---:|---|---:|---:|---:|---:|
@@ -175,6 +177,10 @@ dispute can be, including the kind that never came up. 1,000 simulated datasets 
 The price is an interval that is cautious on small, lopsided samples and on scales, where
 one rater at the wrong end costs more than ten who are a step off. For a gate that is the
 right side to be wrong on.
+
+That is also why a gate at `--level interval` asks where the scale ends (`--scale 1 5`). When
+raters have only used 4 and 5 so far, the file doesn't show that a 1 was possible, and an
+interval that takes 4 to 5 for the whole scale is far too sure of itself.
 
 - **Items are the resampling unit, not annotations.** Three annotators looking
   at the same item produce correlated labels. Resampling annotations
@@ -227,7 +233,7 @@ scorecard.
 
 - per-annotator drift over time (rolling α against the panel)
 - weighting raters by skill: α treats every rater as interchangeable
-- `items_to_settle` is a plan, not a promise: it assumes the agreement stays what it is
+- `items_to_settle` is a plan, not a promise: it assumes that more items would look like these
 
 ## License
 

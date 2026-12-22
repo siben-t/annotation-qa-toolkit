@@ -142,7 +142,7 @@ def main() -> None:
     print("\n" + textwrap.fill(
         f"Against a floor of 0.70 the estimate is {ci.point:.3f} and the interval starts at "
         f"{ci.low:.3f}: {verdict(ci, 0.70)}. Settling it would take about "
-        f"{items_to_settle(ci, df['item_id'].nunique(), 0.70):,} items, so the fix is the rule "
+        f"{items_to_settle(df, 0.70, ci=ci):,} items, so the fix is the rule "
         "and the rater, not more labels.", 62))
 
 

@@ -105,6 +105,35 @@ def test_a_table_whose_cells_moved_is_an_error(tmp_path, text):
     assert run(tmp_path / "l.csv") == 2
 
 
+def test_a_quote_that_never_closes_does_not_swallow_the_rest(tmp_path):
+    """Read the lenient way, this is a clean file of ten items: the forty after the quote are gone."""
+    lines = [f"{i},{a},{'xy'[i % 2] if i < 10 or a == 'A' else 'xy'[(i // 2) % 2]}" for i in range(50) for a in "AB"]
+    lines[20] = lines[20].replace(",A,", ',"A,')
+    (tmp_path / "l.csv").write_text("item_id,annotator,label\n" + "\n".join(lines) + "\n")
+    assert run(tmp_path / "l.csv", "--fail-under", 0.1) == 2
+
+
+def test_trailing_commas_and_pandas_numbers_are_harmless(tmp_path):
+    for name, text in (("a.csv", "item_id,annotator,label\n1,A,1,\n1,B,1.0,\n2.0,A,2,\n2,B,2,\n"),
+                       ("b.csv", ",item_id,annotator,label\n0,1,A,1\n1,1,B,1\n2,2,A,2\n3,2,B,2\n")):
+        (tmp_path / name).write_text(text)
+        df = cli.load_labels(str(tmp_path / name), *COLUMNS)
+        assert sorted(df["item_id"]) == ["1", "1", "2", "2"] and sorted(df["label"].unique()) == ["1", "2"]
+
+
+def test_an_interval_scale_needs_its_ends(tmp_path):
+    """Found in review: raters who have only used 4 and 5 so far look close to agreement, and the
+    low end was above the truth in up to 27% of such samples. One 1 would change that."""
+    rows = [(i, a, 5 if i % 3 or (a == "B" and i == 0) else 4) for i in range(60) for a in "AB"]
+    path = write(tmp_path / "l.csv", rows)
+    gate = [path, "--level", "interval", "--fail-under", 0.6]
+    assert run(*gate) == 2 and run(path, "--level", "interval") == 0
+    assert run(*gate, "--scale", 4, 5) == 0 and run(*gate, "--scale", 1, 5) == 1
+    assert run(*gate, "--categories", "1,2,3,4,5") == 1
+    assert run(*gate, "--scale", 1, 4) == 2 and run(*gate, "--scale", 5, 1) == 2          # a 5 is outside; upside down
+    assert run(path, "--fail-under", 0.6, "--scale", 1, 5) == 2                            # a scale without its level
+
+
 def test_numbers_in_json_keep_their_name(tmp_path):
     rows = [dict(item_id=i, annotator=a, label=None if (i, a) == (3, "A") else 1 + i % 2) for i in range(9) for a in "AB"]
     (tmp_path / "l.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -146,6 +175,7 @@ def test_blank_rows_single_labels_and_case_are_reported(tmp_path):
 def test_files_as_excel_and_pipelines_write_them(tmp_path):
     rows = [(i, a, "café " if i % 2 else " non") for i in range(12) for a in "AB"]
     paths = [write(tmp_path / "bom.csv", rows, "utf-8-sig"), write(tmp_path / "win.csv", rows, "cp1252"),
+             write(tmp_path / "shell.csv", rows, "utf-16"),
              write(tmp_path / "tab.tsv", rows, sep="\t")]
     lines = "\n".join(json.dumps(dict(zip(COLUMNS, r))) for r in rows)
     (tmp_path / "l.jsonl").write_text(lines, encoding="utf-8")
@@ -271,10 +301,20 @@ def test_the_low_end_allows_for_a_far_off_error_that_was_not_seen(level, raters)
 def test_items_to_settle_says_when_more_labels_are_the_wrong_answer():
     df = pd.read_csv(os.path.join(os.path.dirname(__file__), "..", "data", "example_labels.csv"))
     ci = alpha_ci(df)
-    assert (verdict(ci, 0.5), items_to_settle(ci, 60, 0.5)) == ("verified", 0)
-    assert (verdict(ci, 0.8), items_to_settle(ci, 60, 0.8)) == ("blocked", None)
-    assert verdict(ci, 0.6) == "not settled" and 60 < items_to_settle(ci, 60, 0.6) < 600
-    assert items_to_settle(ci, 60, 0.70) > 10_000           # 0.707 against a floor of 0.70
+    assert (verdict(ci, 0.5), items_to_settle(df, 0.5)) == ("verified", 0)
+    assert (verdict(ci, 0.8), items_to_settle(df, 0.8)) == ("blocked", None)
+    assert verdict(ci, 0.6) == "not settled" and 60 < items_to_settle(df, 0.6) < 600
+    assert items_to_settle(df, 0.70) > 10_000               # 0.707 against a floor of 0.70
+
+
+def test_items_to_settle_when_nobody_has_disagreed_yet():
+    """Found in review: 702 at ten items and 318 at thirty, where a hundred settle it."""
+    def agreed(n):
+        return frame([(i, a, "xy"[i % 2]) for i in range(n) for a in "AB"])
+    for n in (10, 30):
+        need = items_to_settle(agreed(n), 0.9)
+        assert n < need < 100
+        assert verdict(alpha_ci(agreed(need)), 0.9) == "verified" != verdict(alpha_ci(agreed(int(need * 0.9))), 0.9)
 
 
 def panel(n, label_of, seed=0):

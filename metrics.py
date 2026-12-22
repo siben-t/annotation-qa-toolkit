@@ -339,15 +339,17 @@ def interpret_alpha(alpha: float) -> str:
 # resamples contain no dispute at all, and the low end comes out too high. With
 # 60 items, two raters, a true alpha of 0.90 and one dominant category, the low
 # end of a "95%" percentile interval was above the truth in 34% of simulated
-# datasets, not 2.5%. So for alpha and Fleiss' kappa the low end is the lower of
-# two bounds: the bootstrap's, and the one implied by exact binomial limits on how
-# common the costly disputes can be, the kind that never came up included. On an ordinal
-# or interval scale that second one matters most: one rater in a hundred who picks the far
-# end costs more than ten who slip by a step, and most small samples hold none of those.
+# datasets, not 2.5%. So for alpha and Fleiss' kappa each end is the further of two
+# bounds: the bootstrap's, and the one implied by exact binomial limits on how common the
+# costly disputes can be, the kind that never came up included. On an ordinal or interval
+# scale that second one matters most: one rater in a hundred who picks the far end costs
+# more than ten who slip by a step, and most small samples hold none of those.
 # validation/check.py measures both.
 
+# `resampled_low` is the bootstrap's own low end, before the exact limits had their say.
 BootstrapCI = namedtuple(
-    "BootstrapCI", "point low high confidence n_resamples n_failed"
+    "BootstrapCI", "point low high confidence n_resamples n_failed resampled_low",
+    defaults=(None,)
 )
 
 
@@ -469,12 +471,13 @@ def _binomial_upper(x: int, n: int, tail: float) -> float:
     x or fewer out of n has probability `tail`."""
     if x >= n:
         return 1.0
+    i = np.arange(x + 1)
+    log_choose = np.concatenate([[0.0], np.cumsum(np.log((n - i[:-1]) / (i[:-1] + 1.0)))])
 
     def at_most_x(p: float) -> float:
-        logs = [math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1)
-                + i * math.log(p) + (n - i) * math.log1p(-p) for i in range(x + 1)]
-        top = max(logs)
-        return math.exp(top) * sum(math.exp(v - top) for v in logs)
+        logs = log_choose + i * math.log(p) + (n - i) * math.log1p(-p)
+        top = logs.max()
+        return math.exp(top) * float(np.exp(logs - top).sum())
 
     low, high = x / n, 1.0
     for _ in range(60):
@@ -492,35 +495,38 @@ def _item_costs(counts, categories, level) -> np.ndarray:
     return 2 * (m * (counts @ x ** 2) - (counts @ x) ** 2) / (m - 1)
 
 
-def _low_from_rare_items(counts, categories, level, tail, finite=True) -> float:
-    """The low end implied by exact limits on how common the costly items are.
+def _rare_item_limits(counts, categories, level, tail, scale=None, finite=True) -> tuple:
+    """(low, high) for alpha, from exact limits on how common the costly items are.
 
     A bootstrap can only repeat what the sample holds. One bad item in a hundred may be five
     in a hundred, and a kind of dispute that was never seen may still be there. So for every
     level of cost, take the exact upper limit on the share of items at least that costly,
     and for the kind not seen, the limit on a count of zero, priced as one rater at the far end
-    of the scale. The worst of these is the low end.
+    of the scale. The worst of these is the low end. The high end is the same the other way
+    round: the costly items may be rarer than here.
     """
     cost, n_items = np.maximum(_item_costs(counts, categories, level), 0.0), len(counts)
-    observed, expected, n = (float(v[0]) for v in _disagreement(counts, np.ones((1, n_items)), categories, level))
+    _, expected, n = (float(v[0]) for v in _disagreement(counts, np.ones((1, n_items)), categories, level))
     if expected <= 1e-12:
-        return float("nan")
-    x = _scores(categories, counts.sum(axis=0), level)
-    widest = 1.0 if x is None else float(np.ptp(x)) ** 2
+        return float("nan"), float("nan")
+    ends = _scores(categories, counts.sum(axis=0), level) if scale is None or level != "interval" else scale
+    widest = 1.0 if ends is None else float(max(ends) - min(ends)) ** 2
     share = _binomial_upper(0, n_items, tail)
-    worst = share * 2 * widest + (1 - share) * cost.mean()
+    most, least = share * 2 * widest + (1 - share) * cost.mean(), cost.mean()
     levels = np.unique(np.round(cost[cost > 1e-12], 9))
     if len(levels) > 40:
         levels = np.unique(np.quantile(levels, np.linspace(0, 1, 40)))
     for at in levels:
         high = cost >= at - 1e-9
-        share = _binomial_upper(int(high.sum()), n_items, tail)
-        rest = cost[~high].mean() if (~high).any() else 0.0
-        worst = max(worst, share * cost[high].mean() + (1 - share) * rest)
-    return 1.0 - (n - 1 if finite else n) * worst * n_items / expected
+        k, rest = int(high.sum()), cost[~high].mean() if (~high).any() else 0.0
+        upper, lower = _binomial_upper(k, n_items, tail), 1 - _binomial_upper(n_items - k, n_items, tail)
+        most = max(most, upper * cost[high].mean() + (1 - upper) * rest)
+        least = min(least, lower * cost[high].mean() + (1 - lower) * rest)
+    per_item = (n - 1 if finite else n) * n_items / expected
+    return 1.0 - per_item * most, 1.0 - per_item * least
 
 
-def _interval(counts, categories, level, n_resamples, confidence, seed, finite=True) -> BootstrapCI:
+def _interval(counts, categories, level, n_resamples, confidence, seed, finite=True, scale=None) -> BootstrapCI:
     def value(weights):
         observed, expected, n = _disagreement(counts, weights, categories, level)
         return _alpha(observed, expected, n + (0 if finite else 1))
@@ -534,20 +540,39 @@ def _interval(counts, categories, level, n_resamples, confidence, seed, finite=T
     values = np.concatenate([value(w) for w in _draws(len(counts), n_resamples, seed)])
     kept = values[~np.isnan(values)]
     tail = (1.0 - confidence) / 2.0
-    low, high = np.quantile(kept, [tail, 1.0 - tail]) if len(kept) else (nan, 1.0)
-    exact = _low_from_rare_items(counts, categories, level, tail, finite)
-    return BootstrapCI(point, float(np.nanmin([low, exact])), float(high), confidence,
-                       n_resamples, int(len(values) - len(kept)))
+    low, high = np.quantile(kept, [tail, 1.0 - tail]) if len(kept) else (nan, nan)
+    exact_low, exact_high = _rare_item_limits(counts, categories, level, tail, scale, finite)
+    return BootstrapCI(point, float(np.nanmin([low, exact_low])), float(np.nanmax([high, exact_high])), confidence,
+                       n_resamples, int(len(values) - len(kept)), float(low))
 
 
 def alpha_ci(df: pd.DataFrame, level: str = "nominal", categories: list = None,
-             n_resamples: int = 2000, confidence: float = 0.95, seed: int = 0) -> BootstrapCI:
+             n_resamples: int = 2000, confidence: float = 0.95, seed: int = 0, scale: tuple = None) -> BootstrapCI:
     """Interval for Krippendorff's alpha, resampled by item. `n_failed` counts the
-    resamples in which every label was the same, so alpha was undefined."""
+    resamples in which every label was the same, so alpha was undefined.
+
+    scale: where an interval scale ends, for example (1, 5). The low end allows for one rater
+    at the wrong end of it, which a small sample rarely shows. Without it the scale is taken
+    to end where the labels (or `categories`) do. If everyone has used 4 and 5 so far, that is
+    a guess, and the low end is only as good as it."""
     if not 0 < confidence < 1:
         raise ValueError(f"confidence must be in (0, 1), got {confidence}")
     counts, categories = _alpha_table(df, level, categories)
-    return _interval(counts, categories, level, n_resamples, confidence, seed)
+    _check_scale(scale, level, categories)
+    return _interval(counts, categories, level, n_resamples, confidence, seed, scale=scale)
+
+
+def _check_scale(scale, level: str, categories: list) -> None:
+    if scale is None:
+        return
+    if level != "interval":
+        raise ValueError("a scale is for level 'interval'; for 'ordinal', `categories` says where it ends")
+    low, high = scale
+    if not low < high:
+        raise ValueError(f"the scale needs its low end first, got {low:g} to {high:g}")
+    outside = [c for c in categories if not low <= float(c) <= high]
+    if outside:
+        raise ValueError(f"labels outside the scale {low:g} to {high:g}: {outside[:5]}")
 
 
 def _kappa_ci(df, n_resamples, confidence, seed) -> BootstrapCI:
@@ -572,23 +597,42 @@ def verdict(ci: BootstrapCI, floor: float) -> str:
     return "blocked" if ci.point < floor else "not settled"
 
 
-def items_to_settle(ci: BootstrapCI, n_items: int, floor: float, power: float = 0.8):
-    """Roughly how many items it takes for the interval to clear `floor`, if the
-    agreement stays what it is: 0 when it already does, None when no number will,
-    because the estimate is not above the floor.
+def items_to_settle(df: pd.DataFrame, floor: float, level: str = "nominal", categories: list = None,
+                    scale: tuple = None, ci: BootstrapCI = None, power: float = 0.8):
+    """Roughly how many items it takes for the interval to clear `floor`, if more of them look
+    like these: 0 when it already does, None when no number will, because the estimate is not
+    above the floor.
 
-    Half-widths shrink with the square root of the sample. `power` is the chance
-    that a sample of that size does the job. A very large answer is a finding:
-    agreement that sits on the floor is fixed by a better rule, not by more labels.
+    Chance shrinks with the square root of the sample, and `power` is how likely a sample of
+    that size is to do the job. Room for a dispute that hasn't been seen shrinks faster, so that
+    part is worked out again at each size. A very large answer is a finding: agreement that sits
+    on the floor is fixed by a better rule, not by more labels. `ci` saves computing it again.
     """
+    ci = ci or alpha_ci(df, level, categories, scale=scale)
     state = verdict(ci, floor)
     if state == "verified":
         return 0
     if state != "not settled" or ci.point <= floor:
         return None
-    reach = (_normal_quantile(1 - (1 - ci.confidence) / 2) + _normal_quantile(power)) \
-        / _normal_quantile(1 - (1 - ci.confidence) / 2)
-    return int(math.ceil(n_items * (reach * (ci.point - ci.low) / (ci.point - floor)) ** 2))
+    counts, categories = _alpha_table(df, level, categories)
+    counts, n = counts[np.argsort(_item_costs(counts, categories, level), kind="stable")], len(counts)
+    tail = (1 - ci.confidence) / 2
+    reach = (_normal_quantile(1 - tail) + _normal_quantile(power)) / _normal_quantile(1 - tail)
+
+    def clears(k: int) -> bool:                         # k items with the same mix of disputes
+        like_these = counts[((np.arange(k) + 0.5) * n / k).astype(int)]
+        return _rare_item_limits(like_these, categories, level, tail, scale)[0] >= floor
+    by_chance = ci.low if ci.resampled_low is None or ci.resampled_low != ci.resampled_low else ci.resampled_low
+    need = max(int(math.ceil(n * (reach * (ci.point - by_chance) / (ci.point - floor)) ** 2)), n + 1)
+    if need > 200_000 or clears(need):
+        return need
+    low, high = need, 2 * need
+    while high <= 200_000 and not clears(high):
+        low, high = high, 2 * high
+    while high - low > max(1, low // 100):
+        mid = (low + high) // 2
+        low, high = (low, mid) if clears(mid) else (mid, high)
+    return high
 
 
 def _normal_quantile(p: float) -> float:

@@ -12,7 +12,9 @@ first, because a version 1 gate may have passed data it should have stopped.
   raters and one dominant category, it sat above the true value in 33% of simulated datasets,
   where a 95% interval promises 2.5%. On a scale, where a rare far-off error costs most, 28%.
   It is now at or under 2.5% in every row of `validation/check.py`, and at most 3.2% in a
-  wider search (five raters, up to 1,000 items).
+  wider search (five raters, up to 1,000 items). The high end had the same fault.
+- `--fail-under` with `--level interval` needs `--scale LOW HIGH`. A sample in which nobody has
+  used the far end yet doesn't show how far off a rater could be.
 - A perfect score on a handful of items had a zero-width interval. It doesn't any more.
 - With `--no-ci` the floor was read against the estimate alone.
 - An uncaught error ended with exit code 1, the same as a failed gate. Every crash is now 2.
@@ -24,9 +26,9 @@ first, because a version 1 gate may have passed data it should have stopped.
 - Numeric labels crashed `--level ordinal`. Files saved by Excel or on Windows now load.
 - Ties were given whichever label sorts first as their "majority".
 - The JSON report could contain NaN, which strict parsers reject.
-- A line separator inside a label (U+2028, which models write) split a JSONL row in two.
 - A CSV with a cell too many in each row was read one column off, without a word: a file with a
-  kappa of 0.33 scored 1.000. That is an error now, and so are two columns of one name.
+  kappa of 0.33 scored 1.000. That is an error now, and so are two columns of one name and a
+  quote that never closes.
 
 **New**
 - `items_to_settle`: how many items would settle the question, or that no number will.
@@ -34,6 +36,7 @@ first, because a version 1 gate may have passed data it should have stopped.
 - `category_alpha`, `disagreement_sources`, `repeatability`.
 - `verdict` with four states: verified, blocked, not settled, undefined.
 - A GitHub Action, and `validation/check.py`, which also covers scales and three raters.
+- `.tsv`, `.jsonl` and `.json` as well as `.csv`.
 - The report carries the SHA-256 of the file it was computed from, and a `readings` list that
   llm-eval-harness turns into a one-page scorecard.
 - 2,000 resamples of 1,000 items take 0.1 seconds. They took two minutes.
@@ -41,7 +44,7 @@ first, because a version 1 gate may have passed data it should have stopped.
 **Changed**
 - `krippendorff_alpha`, `fleiss_kappa` and `cohens_kappa` return NaN, not 1.0, when every
   label is the same. On the bundled data the interval on α moves from 0.569-0.823 to
-  0.565-0.823.
+  0.565-0.824.
 
 ## 1.0 (2026-09-15)
 
