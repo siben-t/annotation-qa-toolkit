@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# the same bytes on every system, so that a report's fingerprint of the data is the same too
+data/* -text
